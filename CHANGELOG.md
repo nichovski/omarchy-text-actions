@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-08
+
 ### Added
 - The result screen shows what changed: added words are highlighted with the theme accent and removed words are struck through.
 - Follow-ups on the result: run any action on it, or type an instruction in the refine box. **Regenerate** (`Ctrl+R`) re-runs the last step, **Undo** (`Ctrl+Z`) goes back one step.
