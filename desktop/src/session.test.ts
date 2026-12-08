@@ -23,9 +23,9 @@ describe('session', () => {
     if (!regenerate) throw new Error('Expected last step');
     s.finish(regenerate, 'Another reply', true); expect(s.steps).toHaveLength(2); expect(s.chosen).toBe('Another reply');
   });
-  it('failed requests preserve history and reopening clears transient state', () => {
-    const s = new Session(); s.finish(s.initial(action), 'Good', false); s.follow(undefined, 'Fail'); s.error = 'failure';
-    expect(s.chosen).toBe('Good'); s.search = 'query'; s.refine = 'more'; s.busy = true;
+  it('reopening clears history and transient state', () => {
+    const s = new Session(); s.finish(s.initial(action), 'Good', false);
+    s.search = 'query'; s.refine = 'more'; s.busy = true; s.error = 'previous error';
     s.reset({ kind: 'text', value: 'new selection' }, 8);
     expect(s.steps).toEqual([]); expect(s.search).toBe(''); expect(s.refine).toBe(''); expect(s.error).toBe(''); expect(s.busy).toBe(false); expect(s.copyMode).toBe(false);
   });

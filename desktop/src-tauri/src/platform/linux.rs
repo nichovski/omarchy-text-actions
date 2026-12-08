@@ -129,13 +129,15 @@ pub fn restore(source: &Source) -> Result<()> {
     anyhow::bail!("Cannot confirm original window focus")
 }
 pub fn wait_modifiers() -> Result<()> {
-    // Xwayland exposes modifier state on Hyprland as well as native X11.
-    let (conn, _) =
-        x11rb::connect(None).context("Cannot check released modifiers (X11/Xwayland required)")?;
+    if wayland() {
+        std::thread::sleep(Duration::from_millis(150));
+        return Ok(());
+    }
+    let (conn, screen) = x11rb::connect(None).context("Cannot check released X11 modifiers")?;
     let start = Instant::now();
     loop {
         let state = conn
-            .query_pointer(conn.setup().roots[0].root)?
+            .query_pointer(conn.setup().roots[screen].root)?
             .reply()?
             .mask;
         let modifiers = x11rb::protocol::xproto::KeyButMask::SHIFT
@@ -166,12 +168,24 @@ pub fn key(source: &Source, paste: bool) -> Result<()> {
         args.extend(["-m", "ctrl"]);
         command("wtype", &args)?;
     } else {
+        let (conn, _) = x11rb::connect(None)?;
+        let setup = conn.setup();
+        let mapping = conn
+            .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)?
+            .reply()?;
+        let code = shortcut_keycode(
+            setup.min_keycode,
+            mapping.keysyms_per_keycode,
+            &mapping.keysyms,
+            if paste { 'v' } else { 'c' },
+        )
+        .context("Copy/paste key is unavailable in the X11 keyboard map")?;
         let mut enigo = Enigo::new(&Settings::default())?;
         enigo.key(Key::Control, Press)?;
         if terminal(&source.class) {
             enigo.key(Key::Shift, Press)?;
         }
-        let result = enigo.key(Key::Unicode(if paste { 'v' } else { 'c' }), Click);
+        let result = enigo.raw(code.into(), Click);
         if terminal(&source.class) {
             enigo.key(Key::Shift, Release)?;
         }
@@ -179,6 +193,16 @@ pub fn key(source: &Source, paste: bool) -> Result<()> {
         result?;
     }
     Ok(())
+}
+fn shortcut_keycode(first: u8, per_keycode: u8, keysyms: &[u32], key: char) -> Option<u8> {
+    if per_keycode == 0 {
+        return None;
+    }
+    keysyms
+        .chunks(usize::from(per_keycode))
+        .position(|symbols| symbols.contains(&u32::from(key)))
+        .and_then(|index| u8::try_from(index).ok())
+        .and_then(|index| first.checked_add(index))
 }
 pub fn position(source: &Source) -> (i32, i32) {
     (source.x, source.y)
@@ -263,4 +287,14 @@ pub fn overlay(source: Option<&Source>) -> Result<()> {
         );
     }
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn copy_key_uses_existing_layout_keycode() {
+        let symbols = [0, 0, 'c' as u32, 'C' as u32, 'v' as u32, 'V' as u32];
+        assert_eq!(super::shortcut_keycode(8, 2, &symbols, 'c'), Some(9));
+        assert_eq!(super::shortcut_keycode(8, 2, &symbols, 'v'), Some(10));
+        assert_eq!(super::shortcut_keycode(8, 0, &[], 'c'), None);
+    }
 }

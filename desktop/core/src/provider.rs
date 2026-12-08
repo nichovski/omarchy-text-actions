@@ -30,16 +30,7 @@ pub async fn resolve_key(model: &Model) -> Result<String> {
         !model.key_command.is_empty(),
         "No API key configured. Open Settings."
     );
-    let mut command = if cfg!(windows) {
-        let mut command = tokio::process::Command::new("cmd.exe");
-        command.args(["/D", "/S", "/C"]);
-        command
-    } else {
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command.arg("-c");
-        command
-    };
-    command.arg(&model.key_command).kill_on_drop(true);
+    let mut command = key_command(&model.key_command);
     let output = tokio::time::timeout(REQUEST_TIMEOUT, command.output())
         .await
         .context("Key command timed out")?
@@ -51,6 +42,25 @@ pub async fn resolve_key(model: &Model) -> Result<String> {
         .to_string();
     anyhow::ensure!(!key.is_empty(), "Key command produced no key");
     Ok(key)
+}
+fn key_command(script: &str) -> tokio::process::Command {
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = tokio::process::Command::new("cmd.exe");
+        command
+            .args(["/D", "/S", "/C"])
+            .raw_arg(format!("\"{script}\""))
+            .creation_flags(0x0800_0000);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    };
+    command.kill_on_drop(true);
+    command
 }
 pub fn body(model: &Model, prompt: &Prompt, input: &Input) -> Value {
     let user = match input {
@@ -128,10 +138,13 @@ impl Provider {
         } else {
             request.bearer_auth(key)
         };
-        let mut response = request
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!("Provider request failed or timed out"))?;
+        let mut response = request.send().await.map_err(|error| {
+            if error.is_timeout() {
+                anyhow::anyhow!("Provider request timed out")
+            } else {
+                anyhow::anyhow!("Provider request failed")
+            }
+        })?;
         let status = response.status();
         anyhow::ensure!(
             response.content_length().unwrap_or_default() <= self.max_response as u64,
@@ -152,7 +165,11 @@ impl Provider {
         let value: Value =
             serde_json::from_slice(&bytes).context("Provider returned invalid JSON")?;
         if !status.is_success() && value["error"]["code"] != "content_filter" {
-            anyhow::bail!("Provider returned HTTP {}", status.as_u16());
+            anyhow::bail!(
+                "Provider returned HTTP {}: {}",
+                status.as_u16(),
+                error_detail(&value)
+            );
         }
         Ok(value)
     }
@@ -179,8 +196,9 @@ impl Provider {
             );
         }
         anyhow::ensure!(
-            response.get("error").is_none(),
-            "Provider rejected the request"
+            response.get("error").is_none_or(Value::is_null),
+            "Provider rejected the request: {}",
+            error_detail(&response)
         );
         let text = response["choices"][0]["message"]["content"]
             .as_str()
@@ -196,6 +214,23 @@ impl Provider {
             model: answered_by,
         })
     }
+}
+fn error_detail(response: &Value) -> String {
+    let message = response["error"]["message"]
+        .as_str()
+        .unwrap_or("Provider rejected the request");
+    let code = response["error"]["code"].as_str().unwrap_or_default();
+    let mut detail = if code.is_empty() {
+        message.to_string()
+    } else {
+        format!("{code}: {message}")
+    };
+    let mut end = detail.len().min(MAX_RESULT_BYTES);
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    detail.truncate(end);
+    detail
 }
 fn filter_categories(response: &Value) -> String {
     let categories = response["error"]["innererror"]["content_filter_result"]

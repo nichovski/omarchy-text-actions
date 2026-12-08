@@ -249,9 +249,10 @@ screens, screenshot preview, drafts, variants, diff, copy and replacement.
 ### Install and start
 
 The **Desktop installers** GitHub Actions workflow builds unsigned AppImage and
-`.deb` artifacts for Linux, NSIS `.exe` for Windows and `.dmg` for macOS. Download
+`.deb` artifacts for Linux, NSIS `.exe` for Windows and universal `.dmg` for
+Apple silicon and Intel macOS. Download
 artifacts from a successful workflow run. They are CI artifacts, not signed
-releases. The initial workflow and native interaction checks are pending; see
+releases. Native installer CI and interaction checks are release gates; see
 [acceptance evidence](docs/features/2026-12-08-cross-platform-desktop.md).
 
 On Arch/Omarchy use the AppImage, copied to the Linux filesystem, for example
@@ -274,9 +275,10 @@ permission. Grant it to the packaged app, then retry capture.
 - On Wayland, set a desktop keybinding to `text-actions-desktop --toggle` using
   the installed executable's full path if it is not on PATH. The shortcut row
   explains this and is disabled. `--toggle` also works on the initial launch.
-- Hyprland capture/paste needs `hyprctl`, `wtype`, `wl-copy`, `wl-paste`, and
-  Xwayland. Xwayland is used to poll released invocation modifiers; this needs
-  a live Hyprland check. The app captures before showing its window and verifies
+- Hyprland capture/paste needs `hyprctl`, `wtype`, `wl-copy` and `wl-paste`.
+  It waits 150 ms before sending the copy/paste shortcut so invocation keys can
+  be released. It does not depend on X11 or Xwayland. The app captures before
+  showing its window and verifies
   source focus before pasting. Other Wayland compositors are not supported for
   automatic capture/paste in this version.
 - X11 needs a running X server and EWMH window manager. Windows uses an explicit
@@ -285,8 +287,10 @@ permission. Grant it to the packaged app, then retry capture.
   Terminal or copy manually. macOS uses Command+C/V and native Accessibility
   window identity. Focus restrictions can prevent replacement on every OS.
   In that case the result remains copied and an error explains manual paste.
-- Capturing preserves text or image clipboard payloads. HTML, file lists and
-  app-private formats are not preserved. Clipboard ownership races are checked
+- Capturing preserves supported text or image clipboard payloads. Unsupported
+  Wayland types are restored through the raw default representation when readable.
+  An unchanged clipboard is left alone, including unsupported native formats.
+  Unknown snapshots are never treated as empty or cleared. Clipboard ownership races are checked
   with a second read, not an OS-wide lock. Avoid changing the clipboard during
   capture. Capturing a screenshot with nothing selected reuses the image.
 
@@ -311,6 +315,12 @@ replaces settings, retaining local keys by model id when imported keys are
 empty. Unknown fields, including `shortcut`, survive transfer. Actions stay
 separate; `TEXT_ACTIONS_ACTIONS` points to a custom action JSON file.
 
+Import accepts incomplete model definitions and unknown provider names, matching
+the engine. Null string fields load as empty; unknown provider types use the
+OpenAI request format. Saving config replaces a symlink with a private file;
+export refuses symlink targets. Malformed config is shown as a settings error
+without aborting startup or overwriting the file.
+
 ```bash
 text-actions-desktop --toggle
 text-actions-desktop export
@@ -326,8 +336,8 @@ may need adjustment after transfer. Unix files are written atomically with
 exports that explicitly include keys.
 
 Rust sends non-streaming OpenAI-compatible or Azure requests with a 120-second
-timeout, a 2 MB response cap and a 100 KB result cap. Input is limited to 200 KB
-text or 15 MB PNG and 40 million decoded pixels. Only prompt-side
+timeout, a 2 MB response cap and a 100 KB result cap. Selected text is truncated
+to 200 KB at a UTF-8 boundary. Images are limited to 15 MB PNG and 40 million decoded pixels. Only prompt-side
 `content_filter` errors retry once on a different configured fallback. Images
 never go to the fallback. Selections, screenshots and history stay in memory;
 the desktop app does not use the shell engine's staging files.

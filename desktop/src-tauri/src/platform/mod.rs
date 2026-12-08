@@ -14,8 +14,8 @@ use windows as os;
 use anyhow::{Context, Result};
 pub use os::Source;
 use std::{
-    io::{Cursor, Read, Write},
-    process::{Command, Stdio},
+    io::{Cursor, Write},
+    process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
 use text_actions_core::input::Input;
@@ -26,7 +26,12 @@ pub fn wayland() -> bool {
 
 #[derive(Clone, PartialEq)]
 enum Payload {
+    Unknown,
     Empty,
+    Raw {
+        bytes: Vec<u8>,
+        mime: Option<String>,
+    },
     Text(String),
     Image(Vec<u8>),
     Rgba {
@@ -34,6 +39,73 @@ enum Payload {
         height: usize,
         bytes: Vec<u8>,
     },
+}
+fn text_payload(bytes: Vec<u8>) -> Payload {
+    match String::from_utf8(bytes) {
+        Ok(text) => Payload::Text(text),
+        Err(error) => Payload::Raw {
+            bytes: error.into_bytes(),
+            mime: Some("text/plain".into()),
+        },
+    }
+}
+fn read_wayland(mut paste: impl FnMut(&[&str]) -> Result<Output>) -> Result<Payload> {
+    let types = paste(&["--list-types"])?;
+    if !types.status.success() {
+        return Ok(
+            if String::from_utf8_lossy(&types.stderr).contains("Nothing is copied") {
+                Payload::Empty
+            } else {
+                Payload::Unknown
+            },
+        );
+    }
+    let types = String::from_utf8_lossy(&types.stdout);
+    let (args, image) = if types
+        .lines()
+        .any(|t| t.starts_with("text/") || matches!(t, "UTF8_STRING" | "STRING" | "TEXT"))
+    {
+        (vec!["--no-newline", "--type", "text"], false)
+    } else if types.lines().any(|t| t == "image/png") {
+        (vec!["--type", "image/png"], true)
+    } else {
+        let output = paste(&["--no-newline"])?;
+        return Ok(if output.status.success() {
+            Payload::Raw {
+                bytes: output.stdout,
+                mime: None,
+            }
+        } else {
+            Payload::Unknown
+        });
+    };
+    let output = paste(&args)?;
+    anyhow::ensure!(output.status.success(), "Cannot read Wayland clipboard");
+    Ok(if image {
+        Payload::Image(output.stdout)
+    } else {
+        text_payload(output.stdout)
+    })
+}
+fn restore_needed(previous: &Payload, captured: &Payload, current: &Payload) -> bool {
+    !matches!(previous, Payload::Unknown)
+        && !matches!(captured, Payload::Unknown)
+        && previous != captured
+        && current == captured
+}
+fn poll_clipboard(
+    previous: &Payload,
+    timeout: Duration,
+    mut read: impl FnMut() -> Result<Payload>,
+) -> Result<Payload> {
+    let start = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(35));
+        let current = read()?;
+        if current != *previous || start.elapsed() >= timeout {
+            return Ok(current);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -48,36 +120,9 @@ impl Platform {
         }
         self.clipboard.as_mut().context("Clipboard unavailable")
     }
-    fn read(&mut self, capped: bool) -> Result<Payload> {
+    fn read(&mut self) -> Result<Payload> {
         if wayland() {
-            let types = command("wl-paste", &["--list-types"])?;
-            let types = String::from_utf8_lossy(&types);
-            if types
-                .lines()
-                .any(|t| t.starts_with("text/") || matches!(t, "UTF8_STRING" | "STRING" | "TEXT"))
-            {
-                let args = ["--no-newline", "--type", "text"];
-                let bytes = if capped {
-                    bounded_command(
-                        "wl-paste",
-                        &args,
-                        text_actions_core::input::MAX_SELECTION_BYTES,
-                    )?
-                } else {
-                    command("wl-paste", &args)?
-                };
-                return Ok(Payload::Text(String::from_utf8(bytes)?));
-            }
-            if types.lines().any(|t| t == "image/png") {
-                let args = ["--type", "image/png"];
-                let bytes = if capped {
-                    bounded_command("wl-paste", &args, text_actions_core::input::MAX_IMAGE_BYTES)?
-                } else {
-                    command("wl-paste", &args)?
-                };
-                return Ok(Payload::Image(bytes));
-            }
-            return Ok(Payload::Empty);
+            return read_wayland(|args| Ok(Command::new("wl-paste").args(args).output()?));
         }
         let clipboard = self.clipboard()?;
         if let Ok(text) = clipboard.get_text() {
@@ -90,9 +135,12 @@ impl Platform {
                 bytes: image.bytes.into_owned(),
             });
         }
-        Ok(Payload::Empty)
+        Ok(Payload::Unknown)
     }
     fn write(&mut self, payload: &Payload) -> Result<()> {
+        if matches!(payload, Payload::Unknown) {
+            return Ok(());
+        }
         if wayland() {
             let (args, bytes) = match payload {
                 Payload::Empty => (vec!["--clear"], &[][..]),
@@ -100,6 +148,14 @@ impl Platform {
                     (vec!["--type", "text/plain;charset=utf-8"], text.as_bytes())
                 }
                 Payload::Image(bytes) => (vec!["--type", "image/png"], bytes.as_slice()),
+                Payload::Raw { bytes, mime } => (
+                    match mime {
+                        Some(mime) => vec!["--type", mime.as_str()],
+                        None => vec![],
+                    },
+                    bytes.as_slice(),
+                ),
+                Payload::Unknown => return Ok(()),
                 Payload::Rgba { .. } => anyhow::bail!("Unexpected Wayland image format"),
             };
             let mut child = Command::new("wl-copy")
@@ -128,66 +184,53 @@ impl Platform {
                 height: *height,
                 bytes: std::borrow::Cow::Borrowed(bytes),
             })?,
-            Payload::Image(_) => anyhow::bail!("Unexpected native image format"),
+            Payload::Image(_) | Payload::Raw { .. } => {
+                anyhow::bail!("Unexpected native image format")
+            }
+            Payload::Unknown => {}
         }
         Ok(())
     }
     pub fn capture(&mut self, reuse_source: bool) -> Result<Input> {
-        if !reuse_source || self.source.is_none() {
+        if reuse_source && self.source.is_none() {
+            return Input::text(String::new());
+        }
+        if !reuse_source {
             self.source = Some(os::active()?);
         }
         let source = self.source.as_ref().context("No source window")?.clone();
         os::restore(&source)?;
         os::wait_modifiers()?;
-        let previous = self.read(false).unwrap_or(Payload::Empty);
-        let capture = (|| {
-            os::key(&source, false)?;
-            let start = Instant::now();
-            loop {
-                std::thread::sleep(Duration::from_millis(35));
-                let current = self.read(true)?;
-                if current != previous || start.elapsed() >= Duration::from_millis(700) {
-                    return Ok::<_, anyhow::Error>(current);
-                }
-            }
-        })();
-        match capture {
-            Ok(captured) => {
-                // A second read avoids overwriting a clipboard update after our capture.
-                if self.read(true).ok().as_ref() == Some(&captured) {
-                    self.write(&previous)?;
-                }
-                match captured {
-                    Payload::Text(text) => Input::text(text),
-                    Payload::Image(bytes) => Input::png(&bytes),
-                    Payload::Rgba {
-                        width,
-                        height,
-                        bytes,
-                    } => {
-                        anyhow::ensure!(
-                            width <= 16000
-                                && height <= 16000
-                                && width.saturating_mul(height) <= 40_000_000,
-                            "Screenshot dimensions exceed limits"
-                        );
-                        let image = image::RgbaImage::from_raw(
-                            width.try_into()?,
-                            height.try_into()?,
-                            bytes,
-                        )
+        let previous = self.read().unwrap_or(Payload::Unknown);
+        os::key(&source, false)?;
+        let captured = poll_clipboard(&previous, Duration::from_millis(700), || self.read())?;
+        if restore_needed(
+            &previous,
+            &captured,
+            &self.read().unwrap_or(Payload::Unknown),
+        ) {
+            self.write(&previous)?;
+        }
+        match captured {
+            Payload::Text(text) => Input::text(text),
+            Payload::Image(bytes) => Input::png(&bytes),
+            Payload::Rgba {
+                width,
+                height,
+                bytes,
+            } => {
+                anyhow::ensure!(
+                    width <= 16000 && height <= 16000 && width.saturating_mul(height) <= 40_000_000,
+                    "Screenshot dimensions exceed limits"
+                );
+                let image =
+                    image::RgbaImage::from_raw(width.try_into()?, height.try_into()?, bytes)
                         .context("Invalid clipboard image")?;
-                        let mut png = Cursor::new(Vec::new());
-                        image.write_to(&mut png, image::ImageFormat::Png)?;
-                        Input::png(png.get_ref())
-                    }
-                    Payload::Empty => Input::text(String::new()),
-                }
+                let mut png = Cursor::new(Vec::new());
+                image.write_to(&mut png, image::ImageFormat::Png)?;
+                Input::png(png.get_ref())
             }
-            Err(error) => {
-                self.write(&previous)?;
-                Err(error)
-            }
+            Payload::Empty | Payload::Unknown | Payload::Raw { .. } => Input::text(String::new()),
         }
     }
     pub fn output(&mut self, text: &str, replace: bool) -> Result<()> {
@@ -224,27 +267,6 @@ pub fn command(program: &str, args: &[&str]) -> Result<Vec<u8>> {
     anyhow::ensure!(output.status.success(), "{program} failed");
     Ok(output.stdout)
 }
-pub fn bounded_command(program: &str, args: &[&str], max: usize) -> Result<Vec<u8>> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut bytes = vec![];
-    child
-        .stdout
-        .take()
-        .context("Missing output pipe")?
-        .take(max as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max {
-        let _ = child.kill();
-        let _ = child.wait();
-        anyhow::bail!("Command output exceeds limit");
-    }
-    anyhow::ensure!(child.wait()?.success(), "{program} failed");
-    Ok(bytes)
-}
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub fn terminal(class: &str) -> bool {
     matches!(
@@ -272,6 +294,118 @@ pub fn terminal(class: &str) -> bool {
 }
 #[cfg(test)]
 mod tests {
+    use super::*;
+    fn output(success: bool, stdout: &[u8], stderr: &[u8]) -> Output {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+        Output {
+            status: std::process::ExitStatus::from_raw(if success { 0 } else { 1 }),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+    #[test]
+    fn empty_wayland_clipboard_is_observed_without_error() {
+        let payload = read_wayland(|_| Ok(output(false, b"", b"Nothing is copied"))).unwrap();
+        assert!(payload == Payload::Empty);
+        let payload =
+            read_wayland(|_| Ok(output(false, b"", b"Cannot connect to display"))).unwrap();
+        assert!(payload == Payload::Unknown);
+    }
+    #[test]
+    fn empty_clipboard_poll_waits_for_a_delayed_copy() {
+        let mut reads = 0;
+        let payload = poll_clipboard(&Payload::Empty, Duration::from_secs(1), || {
+            reads += 1;
+            Ok(if reads < 3 {
+                Payload::Empty
+            } else {
+                Payload::Text("selection".into())
+            })
+        })
+        .unwrap();
+        assert_eq!(reads, 3);
+        assert!(payload == Payload::Text("selection".into()));
+        assert!(
+            poll_clipboard(&Payload::Empty, Duration::ZERO, || Ok(Payload::Empty)).unwrap()
+                == Payload::Empty
+        );
+    }
+    #[test]
+    fn unknown_unchanged_and_newer_clipboards_are_not_restored() {
+        let text = Payload::Text("selection".into());
+        assert!(!restore_needed(&Payload::Unknown, &text, &text));
+        assert!(!restore_needed(
+            &Payload::Empty,
+            &Payload::Unknown,
+            &Payload::Unknown
+        ));
+        assert!(!restore_needed(
+            &Payload::Empty,
+            &Payload::Empty,
+            &Payload::Empty
+        ));
+        assert!(!restore_needed(&text, &text, &text));
+        assert!(!restore_needed(
+            &Payload::Empty,
+            &text,
+            &Payload::Text("newer copy".into())
+        ));
+        assert!(restore_needed(&Payload::Empty, &text, &text));
+    }
+    #[test]
+    fn unsupported_wayland_types_and_invalid_utf8_keep_raw_bytes() {
+        let raw = read_wayland(|args| {
+            Ok(if args == ["--list-types"] {
+                output(true, b"image/jpeg\n", b"")
+            } else {
+                assert_eq!(args, ["--no-newline"]);
+                output(true, &[0xff, 0xd8, 0xff], b"")
+            })
+        })
+        .unwrap();
+        assert!(
+            raw == Payload::Raw {
+                bytes: vec![0xff, 0xd8, 0xff],
+                mime: None
+            }
+        );
+        assert!(!restore_needed(&raw, &raw, &raw));
+        let invalid = text_payload(vec![0xff, 0xfe]);
+        assert!(
+            invalid
+                == Payload::Raw {
+                    bytes: vec![0xff, 0xfe],
+                    mime: Some("text/plain".into())
+                }
+        );
+    }
+    #[test]
+    fn large_previous_text_is_not_capped_while_polling() {
+        let previous = Payload::Text("p".repeat(300_000));
+        let mut reads = 0;
+        let selected = poll_clipboard(&previous, Duration::from_secs(1), || {
+            reads += 1;
+            Ok(if reads == 1 {
+                previous.clone()
+            } else {
+                Payload::Text("selected".into())
+            })
+        })
+        .unwrap();
+        assert_eq!(reads, 2);
+        assert!(restore_needed(&previous, &selected, &selected));
+        assert!(matches!(previous, Payload::Text(text) if text.len() == 300_000));
+    }
+    #[test]
+    fn tray_without_a_source_opens_without_capture() {
+        let mut platform = Platform::default();
+        assert_eq!(platform.capture(true).unwrap(), Input::Text(String::new()));
+        assert!(platform.source.is_none());
+        assert!(platform.clipboard.is_none());
+    }
     #[test]
     fn explicit_terminal_classes() {
         assert!(super::terminal("org.wezfurlong.wezterm"));

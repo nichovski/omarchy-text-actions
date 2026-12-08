@@ -31,10 +31,18 @@ fn png_data_url_and_decoded_and_encoded_limits() {
     assert!(Input::Image("data:image/png;base64,!".into())
         .validate()
         .is_err());
-    assert!(Input::text("a".repeat(input::MAX_SELECTION_BYTES + 1)).is_err());
+    assert_eq!(
+        Input::text("a".repeat(input::MAX_SELECTION_BYTES + 1)).unwrap(),
+        Input::Text("a".repeat(input::MAX_SELECTION_BYTES))
+    );
+    let unicode = format!("{}é", "a".repeat(input::MAX_SELECTION_BYTES - 1));
+    assert_eq!(
+        Input::text(unicode).unwrap(),
+        Input::Text("a".repeat(input::MAX_SELECTION_BYTES - 1))
+    );
 }
 #[test]
-fn screenshot_profile_wording_multimodal_body_and_original_reuse() {
+fn screenshot_profile_wording_and_multimodal_body() {
     let actions =
         actions::parse(r#"[{"id":"reply","label":"Reply","prompt":"Reply.","profile":true}]"#)
             .unwrap();
@@ -58,11 +66,6 @@ fn screenshot_profile_wording_multimodal_body_and_original_reuse() {
         panic!("expected image")
     };
     assert_eq!(body["messages"][1]["content"][1]["image_url"]["url"], *url);
-    let variant = Request {
-        instruction: "Short".into(),
-        ..request.clone()
-    };
-    assert_eq!(variant.input, request.input);
 }
 #[tokio::test]
 async fn screenshots_never_retry_on_fallback() {

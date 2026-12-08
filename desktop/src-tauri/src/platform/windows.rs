@@ -136,7 +136,7 @@ pub fn key(source: &Source, paste: bool) -> Result<()> {
     if terminal {
         enigo.key(Key::Shift, Press)?;
     }
-    let result = enigo.key(Key::Unicode(if paste { 'v' } else { 'c' }), Click);
+    let result = enigo.key(Key::Other(if paste { 0x56 } else { 0x43 }), Click);
     if terminal {
         enigo.key(Key::Shift, Release)?;
     }

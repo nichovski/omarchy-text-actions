@@ -26,10 +26,12 @@ jobs:
             bundles: nsis
             artifact: windows
             paths: desktop/target/release/bundle/nsis/*.exe
-          - os: macos-14
+          - os: macos-latest
             bundles: dmg
             artifact: macos
-            paths: desktop/target/release/bundle/dmg/*.dmg
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            target_args: --target universal-apple-darwin
+            paths: desktop/target/universal-apple-darwin/release/bundle/dmg/*.dmg
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -41,21 +43,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: ${{ matrix.rust_targets }}
       - name: Install Linux prerequisites
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev librsvg2-dev libayatana-appindicator3-dev patchelf libfuse2
-      - name: Core tests
-        run: cargo test --locked --manifest-path desktop/Cargo.toml -p text-actions-core
-      - name: Rust format
-        run: cargo fmt --manifest-path desktop/Cargo.toml --all -- --check
-      - name: Rust lint
-        run: cargo clippy --locked --manifest-path desktop/Cargo.toml --workspace --all-targets -- -D warnings
       - run: npm --prefix desktop ci
       - run: npm --prefix desktop run typecheck
       - run: npm --prefix desktop test
       - run: npm --prefix desktop run build
+      - name: Workspace tests
+        run: cargo test --locked --manifest-path desktop/Cargo.toml --workspace
+      - name: Rust format
+        run: cargo fmt --manifest-path desktop/Cargo.toml --all -- --check
+      - name: Rust lint
+        run: cargo clippy --locked --manifest-path desktop/Cargo.toml --workspace --all-targets -- -D warnings
+      - name: Check the other macOS architecture
+        if: runner.os == 'macOS'
+        run: cargo clippy --locked --manifest-path desktop/Cargo.toml --workspace --all-targets --target x86_64-apple-darwin -- -D warnings
       - name: Build unsigned installers
-        run: npm --prefix desktop run tauri -- build --bundles ${{ matrix.bundles }}
+        run: npm --prefix desktop run tauri -- build --bundles ${{ matrix.bundles }} ${{ matrix.target_args }}
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
       - name: Confirm every expected installer

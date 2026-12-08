@@ -1,6 +1,6 @@
 use crate::Result;
 use anyhow::{bail, Context};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::{
     io::Write,
@@ -10,17 +10,27 @@ use std::{
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Model {
+    #[serde(deserialize_with = "null_string")]
     pub id: String,
+    #[serde(deserialize_with = "null_string")]
     pub label: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "null_string")]
     pub kind: String,
+    #[serde(deserialize_with = "null_string")]
     pub model: String,
+    #[serde(deserialize_with = "null_string")]
     pub base_url: String,
+    #[serde(deserialize_with = "null_string")]
     pub endpoint: String,
+    #[serde(deserialize_with = "null_string")]
     pub deployment: String,
+    #[serde(deserialize_with = "null_string")]
     pub api_version: String,
+    #[serde(deserialize_with = "null_string")]
     pub api_key: String,
+    #[serde(deserialize_with = "null_string")]
     pub api_key_env: String,
+    #[serde(deserialize_with = "null_string")]
     pub key_command: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -72,13 +82,22 @@ impl Model {
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
     pub version: u32,
+    #[serde(deserialize_with = "null_string")]
     pub default_model: String,
+    #[serde(deserialize_with = "null_string")]
     pub fallback_model: String,
+    #[serde(deserialize_with = "null_string")]
     pub profile: String,
+    #[serde(deserialize_with = "null_string")]
     pub shortcut: String,
     pub models: Vec<Model>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+fn null_string<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 impl Default for Config {
     fn default() -> Self {
@@ -238,7 +257,7 @@ pub fn save(path: &Path, config: &Config) -> Result<()> {
 pub fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         anyhow::ensure!(
-            meta.is_file() && !meta.file_type().is_symlink(),
+            meta.is_file() || meta.file_type().is_symlink(),
             "Refusing unsafe file target"
         );
     }

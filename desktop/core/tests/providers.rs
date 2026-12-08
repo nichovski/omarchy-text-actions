@@ -107,16 +107,17 @@ async fn timeout_http_and_empty_output_fail() {
         .respond_with(
             ResponseTemplate::new(200)
                 .set_delay(Duration::from_millis(100))
-                .set_body_json(json!({})),
+                .set_body_json(json!({"choices":[{"message":{"content":"Done"}}]})),
         )
         .mount(&server)
         .await;
     assert_eq!(provider::REQUEST_TIMEOUT, Duration::from_secs(120));
-    assert!(Provider::with_limits(Duration::from_millis(10), 100)
+    let error = Provider::with_limits(Duration::from_millis(10), 100)
         .unwrap()
         .run(&config(model(&server.uri())), &[], &request())
         .await
-        .is_err());
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Provider request timed out");
     server.reset().await;
     for status in [401, 500, 200] {
         Mock::given(method("POST"))
@@ -130,6 +131,30 @@ async fn timeout_http_and_empty_output_fail() {
             .is_err());
         server.reset().await;
     }
+}
+#[tokio::test]
+async fn provider_errors_keep_actionable_details() {
+    let server = MockServer::start().await;
+    for status in [404, 200] {
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(status).set_body_json(json!({"error":{"code":"DeploymentNotFound","message":"The configured deployment does not exist."}}))).mount(&server).await;
+        let error = Provider::new()
+            .unwrap()
+            .run(&config(model(&server.uri())), &[], &request())
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("DeploymentNotFound"));
+        assert!(message.contains("The configured deployment does not exist."));
+        server.reset().await;
+    }
+}
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_key_command_preserves_inner_quotes() {
+    let mut model = model("");
+    model.api_key.clear();
+    model.key_command = "for %i in (\"command key\") do @echo %~i".into();
+    assert_eq!(provider::resolve_key(&model).await.unwrap(), "command key");
 }
 #[tokio::test]
 async fn response_and_result_caps() {

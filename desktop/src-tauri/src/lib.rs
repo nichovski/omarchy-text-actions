@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{Emitter, Manager};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri_plugin_global_shortcut::ShortcutState;
 use text_actions_core::{actions, config, input::Input};
 
 pub struct AppState {
@@ -18,6 +18,8 @@ pub struct AppState {
     input: Mutex<Input>,
     error: Mutex<String>,
     transition: Mutex<Instant>,
+    transitioning: AtomicBool,
+    screen: Mutex<String>,
     generation: AtomicU64,
     capturing: AtomicBool,
     cancel: tokio::sync::watch::Sender<u64>,
@@ -32,6 +34,8 @@ impl Default for AppState {
             input: Mutex::new(Input::Text(String::new())),
             error: Mutex::default(),
             transition: Mutex::new(Instant::now()),
+            transitioning: AtomicBool::new(false),
+            screen: Mutex::new("actions".into()),
             generation: AtomicU64::new(0),
             capturing: AtomicBool::new(false),
             cancel: tokio::sync::watch::channel(0).0,
@@ -53,11 +57,22 @@ pub struct Snapshot {
     shortcut: String,
     screen: String,
 }
-fn snapshot(app: &tauri::AppHandle, screen: &str) -> Result<Snapshot> {
+fn config_for_ui(state: &AppState, loaded: Result<config::Config>) -> Result<config::Config> {
+    match loaded {
+        Ok(config) => Ok(config),
+        Err(error) => {
+            *state.error.lock().map_err(lock_error)? = format!("Cannot load settings: {error}");
+            *state.screen.lock().map_err(lock_error)? = "settings".into();
+            Ok(config::Config::default())
+        }
+    }
+}
+fn snapshot(app: &tauri::AppHandle) -> Result<Snapshot> {
     let state = app.state::<AppState>();
-    let config = config::load(&config::path()?)?;
+    let config = config_for_ui(&state, config::path().and_then(|path| config::load(&path)))?;
     let input = state.input.lock().map_err(lock_error)?.clone();
     let error = state.error.lock().map_err(lock_error)?.clone();
+    let screen = state.screen.lock().map_err(lock_error)?.clone();
     Ok(Snapshot {
         actions: actions::load()?,
         shortcut: config.shortcut().into(),
@@ -66,8 +81,17 @@ fn snapshot(app: &tauri::AppHandle, screen: &str) -> Result<Snapshot> {
         generation: state.generation.load(Ordering::SeqCst),
         error,
         wayland: platform::wayland(),
-        screen: screen.into(),
+        screen,
     })
+}
+struct ShowTransition<'a>(&'a AppState);
+impl Drop for ShowTransition<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut at) = self.0.transition.lock() {
+            *at = Instant::now();
+        }
+        self.0.transitioning.store(false, Ordering::SeqCst);
+    }
 }
 fn lock_error<T>(_: std::sync::PoisonError<T>) -> anyhow::Error {
     anyhow::anyhow!("Application state lock failed")
@@ -89,6 +113,9 @@ fn show(app: &tauri::AppHandle, screen: &str) -> Result<()> {
         .get_webview_window("main")
         .context("Overlay unavailable")?;
     let state = app.state::<AppState>();
+    state.transitioning.store(true, Ordering::SeqCst);
+    let _transition = ShowTransition(&state);
+    *state.screen.lock().map_err(lock_error)? = screen.into();
     *state.transition.lock().map_err(lock_error)? = Instant::now();
     let source = state.platform.lock().map_err(lock_error)?.source.clone();
     let position = source.as_ref().map(platform::source_position);
@@ -111,11 +138,13 @@ fn show(app: &tauri::AppHandle, screen: &str) -> Result<()> {
         }
     }
     window.show()?;
-    window.set_focus()?;
+    if let Err(error) = window.set_focus() {
+        *state.error.lock().map_err(lock_error)? = format!("Cannot focus overlay: {error}");
+    }
     if let Err(error) = platform::overlay(source.as_ref()) {
         *state.error.lock().map_err(lock_error)? = error.to_string();
     }
-    app.emit("overlay-session", snapshot(app, screen)?)?;
+    app.emit("overlay-session", snapshot(app)?)?;
     Ok(())
 }
 fn toggle(app: tauri::AppHandle, from_tray: bool) {
@@ -162,7 +191,8 @@ fn register_shortcut(app: &tauri::AppHandle, shortcut: &str) -> Result<()> {
         !parsed.mods.is_empty(),
         "Shortcut needs at least one modifier"
     );
-    app.global_shortcut()
+    app.try_state::<tauri_plugin_global_shortcut::GlobalShortcut<tauri::Wry>>()
+        .context("Global shortcut service unavailable")?
         .on_shortcut(shortcut, |app, _, event| {
             if event.state == ShortcutState::Pressed {
                 toggle(app.clone(), false);
@@ -189,6 +219,12 @@ fn cli() -> Result<()> {
         .first()
         .is_some_and(|s| matches!(s.as_str(), "export" | "import"))
     {
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
         let path = config::path()?;
         let file = args
             .iter()
@@ -238,10 +274,15 @@ fn cli() -> Result<()> {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let handle = app.handle();
+            let state = handle.state::<AppState>();
+            let config =
+                config_for_ui(&state, config::path().and_then(|path| config::load(&path)))?;
             if !platform::wayland() {
-                handle.plugin(tauri_plugin_global_shortcut::Builder::new().build())?;
-                let config = config::load(&config::path()?)?;
-                match register_shortcut(handle, config.shortcut()) {
+                let registration = handle
+                    .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| register_shortcut(handle, config.shortcut()));
+                match registration {
                     Ok(()) => {
                         *handle
                             .state::<AppState>()
@@ -255,7 +296,7 @@ fn cli() -> Result<()> {
                             .error
                             .lock()
                             .map_err(lock_error)? = format!("Global shortcut unavailable: {error}");
-                        show(handle, "settings")?;
+                        *state.screen.lock().map_err(lock_error)? = "settings".into();
                     }
                 }
             }
@@ -281,7 +322,12 @@ fn cli() -> Result<()> {
                     _ => {}
                 })
                 .build(app)?;
-            if std::env::args().any(|a| a == "--toggle") {
+            let startup_settings = state.screen.lock().map_err(lock_error)?.as_str() == "settings";
+            if startup_settings {
+                if let Err(error) = show(handle, "settings") {
+                    *state.error.lock().map_err(lock_error)? = error.to_string();
+                }
+            } else if std::env::args().any(|a| a == "--toggle") {
                 toggle(handle.clone(), false);
             }
             Ok(())
@@ -294,6 +340,9 @@ fn cli() -> Result<()> {
                     let _ = dismiss(app);
                 }
                 tauri::WindowEvent::Focused(false) => {
+                    if app.state::<AppState>().transitioning.load(Ordering::SeqCst) {
+                        return;
+                    }
                     let app = app.clone();
                     let window = window.clone();
                     tauri::async_runtime::spawn(async move {
@@ -307,6 +356,7 @@ fn cli() -> Result<()> {
                             let unchanged =
                                 state.transition.lock().is_ok_and(|current| *current == at);
                             if unchanged
+                                && !state.transitioning.load(Ordering::SeqCst)
                                 && window.is_visible().unwrap_or(false)
                                 && !window.is_focused().unwrap_or(true)
                             {
@@ -320,4 +370,37 @@ fn cli() -> Result<()> {
         })
         .run(tauri::generate_context!())?;
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn malformed_settings_are_reported_on_settings_screen() {
+        let state = AppState::default();
+        let result = config_for_ui(&state, config::parse("{broken"));
+        assert!(result.unwrap().models.is_empty());
+        assert_eq!(*state.screen.lock().unwrap(), "settings");
+        assert!(state
+            .error
+            .lock()
+            .unwrap()
+            .starts_with("Cannot load settings:"));
+    }
+    #[test]
+    fn controlled_show_ends_with_a_fresh_blur_grace_period() {
+        let state = AppState::default();
+        *state.transition.lock().unwrap() = Instant::now() - Duration::from_secs(2);
+        state.transitioning.store(true, Ordering::SeqCst);
+        {
+            let _guard = ShowTransition(&state);
+            assert!(state.transitioning.load(Ordering::SeqCst));
+        }
+        assert!(!state.transitioning.load(Ordering::SeqCst));
+        assert!(state.transition.lock().unwrap().elapsed() < Duration::from_millis(450));
+    }
+    #[test]
+    fn application_state_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<AppState>();
+    }
 }

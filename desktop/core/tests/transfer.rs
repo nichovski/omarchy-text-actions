@@ -95,9 +95,37 @@ fn invalid_shapes_and_duplicate_ids_rejected() {
         "{}",
         r#"{"models":[{}]}"#,
         r#"{"models":"oops"}"#,
-        r#"{"models":[{"id":"one"},{"id":"one"}]}"#,
+        r#"{"models":[{"id":"one","type":"openai","model":"chat","baseUrl":"https://example.test"},{"id":"one","type":"openai","model":"chat","baseUrl":"https://example.test"}]}"#,
     ] {
         assert!(transfer::replacement(raw, &local()).is_err());
+    }
+}
+#[test]
+fn imports_keep_incomplete_models_and_unknown_provider_types() {
+    let raw = r#"{"models":[{"id":"one","type":"custom-provider","baseUrl":"file:///not-an-http-url","model":null,"apiKey":null},{"id":"two","type":"azure","endpoint":"","deployment":null}] }"#;
+    let imported = transfer::replacement(raw, &local()).unwrap();
+    assert_eq!(imported.models[0].kind, "custom-provider");
+    assert_eq!(imported.models[0].base_url, "file:///not-an-http-url");
+    assert_eq!(imported.models[0].api_key, "test-literal");
+    assert!(imported.models[0].model.is_empty());
+    assert!(imported.models[1].endpoint.is_empty());
+}
+#[test]
+fn export_refuses_directory_and_symlink_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(transfer::export(&local(), dir.path(), false).is_err());
+    #[cfg(unix)]
+    {
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        std::fs::write(&target, "untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(transfer::export(&local(), &link, false).is_err());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "untouched");
+        assert!(std::fs::symlink_metadata(link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 }
 #[test]

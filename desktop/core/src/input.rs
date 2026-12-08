@@ -15,11 +15,12 @@ pub enum Input {
     Image(String),
 }
 impl Input {
-    pub fn text(text: String) -> Result<Self> {
-        anyhow::ensure!(
-            text.len() <= MAX_SELECTION_BYTES,
-            "Selection exceeds 200 KB"
-        );
+    pub fn text(mut text: String) -> Result<Self> {
+        let mut end = text.len().min(MAX_SELECTION_BYTES);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
         Ok(Self::Text(text))
     }
     pub fn png(bytes: &[u8]) -> Result<Self> {

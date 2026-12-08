@@ -17,7 +17,7 @@ fn ipc<T>(result: Result<T>) -> Result<T, String> {
 }
 #[tauri::command]
 pub fn bootstrap(app: tauri::AppHandle) -> Result<Snapshot, String> {
-    ipc(snapshot(&app, "actions"))
+    ipc(snapshot(&app))
 }
 #[tauri::command]
 pub fn hide(app: tauri::AppHandle) -> Result<(), String> {

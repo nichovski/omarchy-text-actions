@@ -152,7 +152,7 @@ pub fn key(_: &Source, paste: bool) -> Result<()> {
     accessibility()?;
     let mut enigo = Enigo::new(&Settings::default()).context("Cannot simulate keyboard input")?;
     enigo.key(Key::Meta, Press)?;
-    let result = enigo.key(Key::Unicode(if paste { 'v' } else { 'c' }), Click);
+    let result = enigo.key(Key::Other(if paste { 9 } else { 8 }), Click);
     enigo.key(Key::Meta, Release)?;
     result?;
     Ok(())

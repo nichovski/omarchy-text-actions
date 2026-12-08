@@ -12,6 +12,12 @@ pub fn default_path() -> Result<PathBuf> {
     .join("text-actions-settings.json"))
 }
 pub fn export(config: &Config, path: &Path, include_keys: bool) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        anyhow::ensure!(
+            meta.is_file() && !meta.file_type().is_symlink(),
+            "Refusing unsafe export target"
+        );
+    }
     config::save(
         path,
         &if include_keys {
@@ -39,7 +45,6 @@ pub fn replacement(raw: &str, local: &Config) -> Result<Config> {
                 model.api_key.clone_from(&old.api_key);
             }
         }
-        model.normalize()?;
     }
     incoming.version = 2;
     incoming.repair_ids();
