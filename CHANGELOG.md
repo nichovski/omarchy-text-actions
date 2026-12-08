@@ -4,6 +4,18 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Added
+- **Screenshots as input**: with nothing selected and an image in the clipboard, the overlay sends the screenshot to the model, which reads the text from it. For a conversation thread it works on the last message, using the earlier ones as context. A screenshot blocked by a content filter is not sent to the fallback model.
+- **Fallback model**: when a provider's content filter (Azure) blocks harmless text, the fallback model (set in a model's settings, `set-fallback` in the script) answers instead, with a small note under the result. Without one, the error is short and names the category.
+- `Ctrl+1` to `Ctrl+9` run the matching item in the action list (numbers follow the filtered list). Each row shows its shortcut.
+- Footer of the main screen: a **model picker** (switch the default model without opening settings) and an **Options** button (settings).
+- New action fields in `actions.json`: `"profile": true` (your Profile text as context, edited in a new Profile screen that shows once an action uses it), `"output": "copy"` (Enter copies), `"options": N` (N drafts to pick from, as cards) and `"variants"` (quick buttons that re-run the action with extra direction; `run --action` takes `--instruction`). New `profile-save` and `set-fallback` commands.
+
+### Fixed
+- Opening the overlay starts clean: the search box and the refine box no longer keep text from last time.
+- Leaving settings with `Esc` puts the cursor back in the search box.
+- An image in the clipboard is no longer staged as garbage text.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

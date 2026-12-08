@@ -17,6 +17,16 @@ select text  ->  Super+Alt+A  ->  pick an action  ->  Enter replaces the selecti
   `Ctrl+Shift+C`).
 - 7 built-in actions in `actions.json` (Improve, Grammar, Longer, Shorter,
   Simplify, Rephrase, Continue) plus free-form instructions.
+  `Ctrl+1`..`Ctrl+9` run an item directly.
+- **Screenshots work too**: take a screenshot (it goes to the clipboard),
+  select nothing, open the overlay and pick an action. The model reads the
+  text from the image; for a conversation thread it works on the last message,
+  using the earlier ones as context. Needs a model that reads images.
+- Footer: switch the model, open Options.
+- **Fallback model** for when a provider's content filter blocks harmless text.
+- Your own actions can add a Profile as context, give several drafts to pick
+  from, show quick variant buttons, or copy instead of replace (see
+  [Action options](#action-options)).
 - **Manage your own models** inside the overlay: provider, base URL, model,
   and API key source. Saved to one file.
 - Any OpenAI-compatible endpoint (OpenRouter, OpenAI, Groq, Ollama, LM Studio,
@@ -57,10 +67,12 @@ o.bind("SUPER + ALT + A", "Text actions", "$HOME/.config/omarchy/plugins/nichovs
 
 1. Select text in any window.
 2. Press `Super+Alt+A`. The overlay captures the selection and opens.
-3. Type to filter an action and press `Enter`, or type an instruction
+3. Press `Ctrl+1` to `Ctrl+9` to run that item in the list. Or type to filter an action and press `Enter`, or type an instruction
    (e.g. "translate to German") and press `Enter`.
 4. `Enter` replaces the selection, `Copy` copies the result, `Esc` goes back.
-5. Not quite right? Click a follow-up action, or type an instruction in the box
+5. No text selected but a screenshot in the clipboard? The overlay says so, and
+   any action works on the screenshot instead.
+6. Not quite right? Click a follow-up action, or type an instruction in the box
    under the result and press `Enter` to run it on the result. `Ctrl+R`
    regenerates the last step, `Ctrl+Z` undoes it.
 
@@ -70,8 +82,10 @@ o.bind("SUPER + ALT + A", "Text actions", "$HOME/.config/omarchy/plugins/nichovs
 
 Open settings from the overlay:
 
-- the **Model: ...** button in the footer, or
+- the **Options** button in the footer, or
 - `Ctrl+,`
+
+The model picker in the footer switches the default model directly.
 
 From there you can add, edit, delete, and choose the default model. Each
 model has:
@@ -90,6 +104,42 @@ model has:
 The key is resolved in that order: **API key, then env var, then command**.
 Use whichever fits you; nothing requires a specific secret tool.
 
+### Fallback model
+
+Some providers (Azure OpenAI) run a content filter that can block harmless
+text, for example a post that asks people to "dm me your rates". Open a model
+in settings and press **Set as fallback**: when the chosen model's filter
+blocks a request, the fallback answers instead and a small note says so.
+
+### Action options
+
+Actions in `actions.json` take a few optional fields:
+
+- `"profile": true` sends your **Profile** as context (who you are, how you
+  write). Once an action uses it, a **Profile** button shows in the footer
+  (and `p` in settings); `Ctrl+S` saves. The action refuses to run without it.
+- `"output": "copy"` makes `Enter` copy the result instead of replacing the
+  selection (useful for replies to someone else's text).
+- `"options": 3` asks for 3 drafts, shown as cards. `Ctrl+1`..`Ctrl+3` or a
+  click copies one, `Up`/`Down` picks, `Enter` uses the picked one; follow-ups
+  work on the picked draft.
+- `"variants"` shows quick buttons on the result that re-run the action with
+  extra direction:
+
+```json
+{
+  "id": "reply",
+  "label": "Reply",
+  "profile": true,
+  "output": "copy",
+  "options": 3,
+  "variants": [
+    { "label": "Agree", "instruction": "Agree and build on it with something concrete." }
+  ],
+  "prompt": "Write a short reply to the post the user provides, in the voice of the profile."
+}
+```
+
 ## Config file
 
 Everything is stored in one file:
@@ -102,6 +152,8 @@ Everything is stored in one file:
 {
   "version": 2,
   "defaultModel": "gpt-4o-mini",
+  "fallbackModel": "",
+  "profile": "Indie dev building Omarchy plugins. Direct, practical, no hype.",
   "models": [
     {
       "id": "gpt-4o-mini",
@@ -165,6 +217,10 @@ Secrets and user text stay off the process command line:
   marker, and refuses a planted directory or symlink; staged files are written
   through a fresh temp file, so a symlink cannot redirect a write. The previous
   clipboard is saved and restored whole, so the cap never truncates it.
+- A screenshot is staged in the same state dir (`image`, `0600`, capped by
+  `TEXT_ACTIONS_MAX_IMAGE_BYTES`, default 15 MB) and reaches the request body
+  through files. A screenshot is never sent to the fallback model, which may
+  not read images.
 
 ## License
 

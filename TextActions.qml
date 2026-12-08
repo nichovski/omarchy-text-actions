@@ -2,6 +2,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
 import QtQuick
+import QtQuick.Controls as QQC
 import QtQuick.Layouts
 import qs.Commons
 import qs.Ui
@@ -23,20 +24,34 @@ Item {
   property var allActions: []
   property var filtered: []
   property int selectedIndex: 0
-  property string mode: "actions" // actions | result
+  property string mode: "actions" // actions | result | settings | edit | profile
   property bool busy: false
   property var steps: []
   property var pendingStep: null
   property bool pendingReplace: false
   readonly property var lastStep: root.steps.length > 0 ? root.steps[root.steps.length - 1] : null
   readonly property string resultText: root.lastStep ? root.lastStep.output : ""
+  // Actions with "options": N return N drafts split by --- lines; the user
+  // picks one. chosenText is what copy, paste and follow-ups use.
+  readonly property var options: root.lastStep && root.actionOptions(root.lastStep.action) > 1
+    ? root.splitOptions(root.resultText) : []
+  property int optionIndex: 0
+  readonly property string chosenText: root.options.length > 1
+    ? root.options[Math.min(root.optionIndex, root.options.length - 1)] : root.resultText
   property string errorText: ""
   property bool stagedSelection: false
+  // Nothing was selected but the clipboard held an image (a screenshot): the
+  // model reads the text from it.
+  property bool stagedImage: false
+  // The run started from an action whose result is copied, not pasted
+  // (e.g. a reply: the selection is someone else's post).
+  property bool copyMode: false
 
   // Settings: the model list lives in the one config file the script owns.
   property var config: ({ version: 2, defaultModel: "", models: [] })
   property var configModels: []
   property string defaultModelId: ""
+  property string fallbackModelId: ""
   property int settingsIndex: 0
   property string editingId: ""
   property string settingsError: ""
@@ -50,6 +65,10 @@ Item {
   property string fEndpoint: ""
   property string fDeployment: ""
   property string fApiVersion: ""
+  property string profileText: ""
+  property string profileBack: "settings" // where Esc/Save on Profile returns
+  // The Profile screen only matters when an action in actions.json uses it.
+  readonly property bool usesProfile: root.allActions.some(function(a) { return a.profile === true })
 
   readonly property string pluginId: (root.manifest && root.manifest.id) || "nichovski.text-actions"
   readonly property string scriptPath: Quickshell.env("HOME") + "/.config/omarchy/plugins/" + root.pluginId + "/bin/text-actions"
@@ -79,7 +98,10 @@ Item {
     try { payload = JSON.parse(String(payloadJson || "{}")) } catch (e) { payload = {} }
     root.selectedText = String(payload.text || "")
     root.stagedSelection = payload.staged === true
+    root.stagedImage = payload.image === true
     root.filterText = ""
+    input.text = ""
+    refineInput.text = ""
     root.selectedIndex = 0
     root.mode = "actions"
     root.busy = false
@@ -136,8 +158,8 @@ Item {
     }
   }
 
-  // A run is one step: { input, output, action, instruction }. The first step
-  // works on the selection; follow-ups work on the current result. Undo pops a
+  // A run is one step: { input, output, action, instruction, fromSelection }.
+  // The first step works on the selection; follow-ups work on the current result. Undo pops a
   // step, regenerate re-runs the last one on the same input.
   function actionLabel(id) {
     for (var i = 0; i < root.allActions.length; i++)
@@ -152,12 +174,14 @@ Item {
     root.errorText = ""
     root.pendingStep = step
     root.pendingReplace = replaceLast
-    var first = root.steps.length === 0 || (replaceLast && root.steps.length === 1)
     var args = [root.scriptPath, "run"]
-    if (step.action !== "") { args.push("--action"); args.push(step.action) }
+    if (step.action !== "") {
+      args.push("--action"); args.push(step.action)
+      if (step.instruction !== "") { args.push("--instruction"); args.push(step.instruction) }
+    }
     else args.push("--custom")
     var payload = step.action === "" ? step.instruction + "\n" : ""
-    if (first && root.stagedSelection) {
+    if (step.fromSelection && root.stagedSelection) {
       args.push("--staged")
     } else {
       // Follow-ups send their input over stdin, never on the command line.
@@ -178,33 +202,81 @@ Item {
     if (root.pendingReplace && list.length > 0) list[list.length - 1] = step
     else list.push(step)
     root.steps = list
+    root.optionIndex = 0
+  }
+
+  function actionOptions(id) {
+    for (var i = 0; i < root.allActions.length; i++)
+      if (root.allActions[i].id === id) return Number(root.allActions[i].options || 1)
+    return 1
+  }
+
+  function splitOptions(text) {
+    var parts = String(text).split(/\n\s*-{3,}\s*\n/).map(function(p) {
+      return p.trim().replace(/^(\d+[.)]|[-*])\s+/, "")
+    }).filter(function(p) { return p !== "" })
+    return parts.length > 1 ? parts : []
+  }
+
+  function moveOption(delta) {
+    if (root.options.length < 2) return
+    root.optionIndex = (root.optionIndex + delta + root.options.length) % root.options.length
+  }
+
+  function copyOption(n) {
+    if (n >= root.options.length) return
+    root.optionIndex = n
+    root.copyResult()
+  }
+
+  function actionOutput(id) {
+    for (var i = 0; i < root.allActions.length; i++)
+      if (root.allActions[i].id === id) return String(root.allActions[i].output || "replace")
+    return "replace"
+  }
+
+  // Optional quick variants of an action, e.g. reply tones:
+  // [{ label, instruction }]. The variant re-runs the action on the original
+  // input with the instruction as extra direction.
+  function actionVariants(id) {
+    for (var i = 0; i < root.allActions.length; i++)
+      if (root.allActions[i].id === id) return root.allActions[i].variants || []
+    return []
+  }
+
+  function runVariant(v) {
+    if (root.busy || root.steps.length === 0) return
+    var first = root.steps[0]
+    root.startStep({ input: first.input, output: "", action: first.action, instruction: String(v.instruction), fromSelection: first.fromSelection }, false)
   }
 
   function runAction(id) {
     root.steps = []
-    root.startStep({ input: root.selectedText, output: "", action: id, instruction: "" }, false)
+    root.copyMode = root.actionOutput(id) === "copy"
+    root.startStep({ input: root.selectedText, output: "", action: id, instruction: "", fromSelection: true }, false)
   }
 
   function runCustom(instruction) {
     root.steps = []
-    root.startStep({ input: root.selectedText, output: "", action: "", instruction: instruction }, false)
+    root.copyMode = false
+    root.startStep({ input: root.selectedText, output: "", action: "", instruction: instruction, fromSelection: true }, false)
   }
 
   function followUp(id) {
-    if (root.resultText === "") return
-    root.startStep({ input: root.resultText, output: "", action: id, instruction: "" }, false)
+    if (root.chosenText === "") return
+    root.startStep({ input: root.chosenText, output: "", action: id, instruction: "", fromSelection: false }, false)
   }
 
   function refine(instruction) {
-    if (root.resultText === "" || instruction.trim() === "") return
+    if (root.chosenText === "" || instruction.trim() === "") return
     refineInput.text = ""
-    root.startStep({ input: root.resultText, output: "", action: "", instruction: instruction.trim() }, false)
+    root.startStep({ input: root.chosenText, output: "", action: "", instruction: instruction.trim(), fromSelection: false }, false)
   }
 
   function regenerate() {
     if (root.busy || root.steps.length === 0) return
     var last = root.steps[root.steps.length - 1]
-    root.startStep({ input: last.input, output: "", action: last.action, instruction: last.instruction }, true)
+    root.startStep({ input: last.input, output: "", action: last.action, instruction: last.instruction, fromSelection: last.fromSelection }, true)
   }
 
   function undoStep() {
@@ -219,21 +291,44 @@ Item {
   function backToActions() {
     if (root.busy) return
     root.steps = []
+    root.showActions()
+  }
+
+  function showActions() {
     root.mode = "actions"
     Qt.callLater(function() { input.forceActiveFocus() })
   }
 
+  // paste/copy read the staged result; with options, stage the chosen one first.
+  function withChosen(then) {
+    if (root.options.length < 2) { then(); return }
+    stageProc.payload = root.chosenText
+    stageProc.after = then
+    stageProc.stdinEnabled = true
+    stageProc.running = true
+  }
+
   function replaceSelection() {
-    if (root.busy || root.resultText === "") return
+    if (root.busy || root.chosenText === "") return
     root.dismiss()
-    pasteProc.command = [root.scriptPath, "paste"]
-    pasteProc.running = true
+    root.withChosen(function() {
+      pasteProc.command = [root.scriptPath, "paste"]
+      pasteProc.running = true
+    })
+  }
+
+  // Enter on the result: copy for copy-mode runs, otherwise replace.
+  function acceptResult() {
+    if (root.copyMode) root.copyResult()
+    else root.replaceSelection()
   }
 
   function copyResult() {
-    if (root.busy || root.resultText === "") return
-    copyProc.command = [root.scriptPath, "copy"]
-    copyProc.running = true
+    if (root.busy || root.chosenText === "") return
+    root.withChosen(function() {
+      copyProc.command = [root.scriptPath, "copy"]
+      copyProc.running = true
+    })
     root.dismiss()
   }
 
@@ -296,14 +391,6 @@ Item {
 
   // --- settings --------------------------------------------------------
 
-  function currentModelLabel() {
-    for (var i = 0; i < root.configModels.length; i++) {
-      if (root.configModels[i].id === root.defaultModelId)
-        return String(root.configModels[i].label || root.configModels[i].id)
-    }
-    return root.configModels.length > 0 ? "no default" : "no models"
-  }
-
   function reloadConfig() {
     configProc.running = false
     configProc.running = true
@@ -315,6 +402,8 @@ Item {
     root.config = cfg
     root.configModels = Array.isArray(cfg.models) ? cfg.models : []
     root.defaultModelId = String(cfg.defaultModel || "")
+    root.fallbackModelId = String(cfg.fallbackModel || "")
+    root.profileText = String(cfg.profile || "")
     if (root.settingsIndex >= root.configModels.length)
       root.settingsIndex = Math.max(0, root.configModels.length - 1)
     if (root.mode === "settings")
@@ -373,8 +462,35 @@ Item {
     deleteProc.running = true
   }
 
+  function openProfile(back) {
+    root.profileBack = back || "settings"
+    root.settingsError = ""
+    profileArea.text = root.profileText
+    root.mode = "profile"
+    Qt.callLater(function() { profileArea.forceActiveFocus() })
+  }
+
+  function saveProfile() {
+    root.settingsError = ""
+    profileSaveProc.payload = profileArea.text
+    profileSaveProc.stdinEnabled = true
+    profileSaveProc.running = true
+  }
+
+  function leaveProfile() {
+    root.settingsError = ""
+    if (root.profileBack === "actions") root.showActions()
+    else { root.mode = "settings"; Qt.callLater(function() { settingsView.forceActiveFocus() }) }
+  }
+
   function useModel(id) {
     useProc.command = [root.scriptPath, "set-model", id]
+    useProc.running = true
+  }
+
+  // The fallback answers when the chosen model's content filter blocks a request.
+  function useFallback(id) {
+    useProc.command = [root.scriptPath, "set-fallback", id]
     useProc.running = true
   }
 
@@ -422,11 +538,17 @@ Item {
     id: stageProc
     property string payload: ""
     stdinEnabled: true
+    property var after: null
     command: [root.scriptPath, "stage-result"]
     onStarted: {
       write(stageProc.payload)
       stageProc.payload = ""
       stageProc.stdinEnabled = false
+    }
+    onExited: function(code) {
+      var then = stageProc.after
+      stageProc.after = null
+      if (code === 0 && then) then()
     }
   }
 
@@ -471,6 +593,23 @@ Item {
     onExited: function(code) {
       if (code === 0) { root.mode = "settings"; root.reloadConfig() }
       else if (root.settingsError === "") root.settingsError = "Could not delete the model."
+    }
+  }
+
+  Process {
+    id: profileSaveProc
+    property string payload: ""
+    stdinEnabled: true
+    command: [root.scriptPath, "profile-save"]
+    onStarted: {
+      write(profileSaveProc.payload)
+      profileSaveProc.payload = ""
+      profileSaveProc.stdinEnabled = false
+    }
+    stderr: StdioCollector { waitForEnd: true; onStreamFinished: if (text.trim() !== "") root.settingsError = text.trim().slice(0, root.maxText) }
+    onExited: function(code) {
+      if (code === 0) { root.reloadConfig(); root.leaveProfile() }
+      else if (root.settingsError === "") root.settingsError = "Could not save the profile."
     }
   }
 
@@ -535,7 +674,7 @@ Item {
         spacing: root.contentSpacing
         Keys.onPressed: function(event) {
           if (event.key === Qt.Key_Escape) {
-            root.mode = "actions"
+            root.showActions()
             event.accepted = true
           } else if (event.key === Qt.Key_Down) {
             if (root.configModels.length > 0) root.settingsIndex = Math.min(root.settingsIndex + 1, root.configModels.length - 1)
@@ -548,6 +687,9 @@ Item {
             event.accepted = true
           } else if (event.text === "n") {
             root.newModel()
+            event.accepted = true
+          } else if (event.text === "p" && root.usesProfile) {
+            root.openProfile("settings")
             event.accepted = true
           }
         }
@@ -562,6 +704,13 @@ Item {
             color: root.foreground
             font.family: root.fontFamily
             font.pixelSize: Style.font.title
+          }
+          Button {
+            visible: root.usesProfile
+            text: "Profile"
+            tooltipText: "p"
+            foreground: root.foreground
+            onClicked: root.openProfile("settings")
           }
           Button {
             text: "+ Add"
@@ -644,6 +793,7 @@ Item {
                 Text {
                   textFormat: Text.PlainText
                   text: (modelData.type === "azure" ? "Azure · " : "") + (modelData.model || "")
+                    + (root.fallbackModelId === modelData.id ? "  · fallback" : "")
                   color: hot ? root.selectedForeground : root.foreground
                   opacity: 0.6
                   font.family: root.fontFamily
@@ -675,7 +825,7 @@ Item {
         Text {
           Layout.fillWidth: true
           textFormat: Text.PlainText
-          text: "Enter edit  ·  n new  ·  Esc close"
+          text: root.usesProfile ? "Enter edit  ·  n new  ·  p profile  ·  Esc close" : "Enter edit  ·  n new  ·  Esc close"
           color: root.foreground
           opacity: 0.55
           font.family: root.fontFamily
@@ -848,6 +998,13 @@ Item {
               foreground: root.foreground
               onClicked: root.useModel(root.editingId)
             }
+            Button {
+              visible: root.editingId !== ""
+              text: root.fallbackModelId === root.editingId ? "Clear fallback" : "Set as fallback"
+              tooltipText: "Answers when another model's content filter blocks a request"
+              foreground: root.foreground
+              onClicked: root.useFallback(root.fallbackModelId === root.editingId ? "" : root.editingId)
+            }
             Item { Layout.fillWidth: true }
             Button {
               visible: root.editingId !== ""
@@ -871,6 +1028,113 @@ Item {
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
           }
+        }
+      }
+
+      // --- Profile: who you are, sent with "profile" actions -----------
+      ColumnLayout {
+        id: profileView
+        anchors.fill: parent
+        anchors.topMargin: card.contentTopInset
+        anchors.rightMargin: card.contentRightInset
+        anchors.bottomMargin: card.contentBottomInset
+        anchors.leftMargin: card.contentLeftInset
+        visible: root.mode === "profile"
+        spacing: root.contentSpacing
+
+        Text {
+          Layout.fillWidth: true
+          textFormat: Text.PlainText
+          text: "Profile"
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.title
+        }
+
+        Text {
+          Layout.fillWidth: true
+          textFormat: Text.PlainText
+          text: "Who you are, what you build, how you write. Sample posts help. Sent as context with actions that use the profile."
+          color: root.foreground
+          opacity: 0.7
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+
+        Text {
+          Layout.fillWidth: true
+          visible: root.settingsError !== ""
+          textFormat: Text.PlainText
+          text: root.settingsError
+          color: Color.urgent
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+
+        // The kit has no multi-line input, so this is Qt's TextArea dressed
+        // like the kit's TextField.
+        QQC.ScrollView {
+          Layout.fillWidth: true
+          Layout.fillHeight: true
+          background: BorderSurface {
+            color: Style.controlFill(profileArea.activeFocus, false, root.foreground, Color.accent)
+            borderSpec: Border.controlSpec(profileArea.activeFocus ? "focus" : "normal", root.foreground, Color.accent)
+            radius: Style.cornerRadius
+          }
+
+          QQC.TextArea {
+            id: profileArea
+            wrapMode: TextEdit.Wrap
+            placeholderText: "e.g. Indie dev building Omarchy plugins. Direct, practical, a bit dry. No hype."
+            placeholderTextColor: Qt.darker(root.foreground, 1.6)
+            color: root.foreground
+            selectionColor: Style.selectionFillFor(root.foreground, Color.accent)
+            selectedTextColor: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
+            padding: Style.spacing.controlPaddingX
+            background: null
+            Keys.priority: Keys.BeforeItem
+            Keys.onPressed: function(event) {
+              if (event.key === Qt.Key_Escape) {
+                root.leaveProfile()
+                event.accepted = true
+              } else if (event.key === Qt.Key_S && (event.modifiers & Qt.ControlModifier)) {
+                root.saveProfile()
+                event.accepted = true
+              }
+            }
+          }
+        }
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: root.contentSpacing
+          Button {
+            text: "Save"
+            selected: true
+            foreground: root.foreground
+            accent: Color.accent
+            onClicked: root.saveProfile()
+          }
+          Item { Layout.fillWidth: true }
+          Button {
+            text: "Back"
+            foreground: root.foreground
+            onClicked: root.leaveProfile()
+          }
+        }
+
+        Text {
+          Layout.fillWidth: true
+          textFormat: Text.PlainText
+          text: "Ctrl+S save  ·  Esc back"
+          color: root.foreground
+          opacity: 0.55
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
         }
       }
 
@@ -903,6 +1167,11 @@ Item {
             } else if (event.key === Qt.Key_Comma && (event.modifiers & Qt.ControlModifier)) {
               root.openSettings()
               event.accepted = true
+            } else if ((event.modifiers & Qt.ControlModifier) && event.key >= Qt.Key_1 && event.key <= Qt.Key_9) {
+              // Ctrl+N runs the Nth item of the (filtered) list.
+              var n = event.key - Qt.Key_1
+              if (!root.busy && n < root.filtered.length) root.runAction(root.filtered[n].id)
+              event.accepted = true
             } else if (event.key === Qt.Key_Down) {
               root.move(1)
               event.accepted = true
@@ -922,7 +1191,9 @@ Item {
           Layout.maximumHeight: Style.space(44)
           visible: root.mode === "actions"
           textFormat: Text.PlainText
-          text: root.selectedText !== "" ? root.selectedText : "No text selected - type an instruction and press Enter."
+          text: root.selectedText !== "" ? root.selectedText
+            : root.stagedImage ? "Screenshot from the clipboard - pick an action and the model reads it."
+            : "No text selected - type an instruction and press Enter."
           color: root.foreground
           opacity: 0.6
           font.family: root.fontFamily
@@ -990,6 +1261,16 @@ Item {
                 elide: Text.ElideRight
                 Layout.fillWidth: true
               }
+
+              Text {
+                visible: index < 9
+                textFormat: Text.PlainText
+                text: "Ctrl+" + (index + 1)
+                color: hot ? root.selectedForeground : root.foreground
+                opacity: 0.45
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
             }
 
             MouseArea {
@@ -1027,13 +1308,22 @@ Item {
           visible: root.mode === "result"
           clip: true
           contentWidth: width
-          contentHeight: resultBody.implicitHeight
+          contentHeight: resultCol.implicitHeight
           boundsBehavior: Flickable.StopAtBounds
+
+          Column {
+            id: resultCol
+            width: resultPane.width
+            spacing: Style.space(6)
 
           Text {
             id: resultBody
+            visible: root.busy || root.options.length < 2
             // Marks what the last step changed in its own input.
-            readonly property string diff: root.busy || !root.lastStep ? ""
+            // A copy-mode answer to someone's post is new text, not an edit.
+            readonly property string diff: root.busy || !root.lastStep
+              || root.actionOutput(root.lastStep.action) === "copy"
+              || root.lastStep.input === "" ? ""
               : root.diffHtml(root.lastStep.input, root.resultText)
             width: resultPane.width
             textFormat: diff !== "" ? Text.RichText : Text.PlainText
@@ -1043,19 +1333,95 @@ Item {
             font.pixelSize: Style.font.body
             wrapMode: Text.WordWrap
           }
+
+          // One card per draft: click or Ctrl+N copies it, Up/Down picks.
+          Repeater {
+            model: root.busy ? [] : root.options
+            delegate: Rectangle {
+              required property var modelData
+              required property int index
+              readonly property bool hot: index === root.optionIndex
+              width: resultCol.width
+              height: optionText.implicitHeight + Style.spacing.controlPaddingY * 2
+              radius: root.cornerRadius
+              color: hot ? root.selectedBackground : "transparent"
+              border.width: 1
+              border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, hot ? 0.5 : 0.2)
+
+              RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: Style.spacing.controlPaddingX
+                anchors.rightMargin: Style.spacing.controlPaddingX
+                spacing: Style.spacing.controlPaddingX
+
+                Text {
+                  id: optionText
+                  Layout.fillWidth: true
+                  textFormat: Text.PlainText
+                  text: modelData
+                  color: hot ? root.selectedForeground : root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  wrapMode: Text.WordWrap
+                }
+
+                Text {
+                  visible: index < 9
+                  textFormat: Text.PlainText
+                  text: "Ctrl+" + (index + 1)
+                  color: hot ? root.selectedForeground : root.foreground
+                  opacity: 0.45
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+              }
+
+              MouseArea {
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onContainsMouseChanged: if (containsMouse) root.optionIndex = index
+                onClicked: root.copyOption(index)
+              }
+            }
+          }
+          }
         }
 
         Text {
           Layout.fillWidth: true
           visible: root.mode === "result" && !root.busy && root.errorText !== ""
           textFormat: Text.PlainText
-          text: root.errorText
-          color: Color.urgent
+          // "note:" lines (e.g. the fallback answered) are hints, not errors.
+          readonly property bool isNote: root.errorText.indexOf("note:") === 0
+          text: isNote ? root.errorText.slice(5).trim() : root.errorText
+          color: isNote ? root.foreground : Color.urgent
+          opacity: isNote ? 0.6 : 1
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           wrapMode: Text.WordWrap
           maximumLineCount: 4
           elide: Text.ElideRight
+        }
+
+        // Variants re-run the first action with extra direction (reply tones).
+        Flow {
+          readonly property var variants: root.steps.length > 0 ? root.actionVariants(root.steps[0].action) : []
+          Layout.fillWidth: true
+          visible: root.mode === "result" && root.resultText !== "" && variants.length > 0
+          spacing: Style.space(4)
+          Repeater {
+            model: parent.variants
+            delegate: Button {
+              required property var modelData
+              text: modelData.label
+              fontSize: Style.font.caption
+              bordered: true
+              foreground: Color.accent
+              opacity: root.busy ? 0.5 : 1
+              onClicked: root.runVariant(modelData)
+            }
+          }
         }
 
         // Follow-ups run an action on the current result.
@@ -1095,13 +1461,19 @@ Item {
               event.accepted = true
             } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
               if (refineInput.text.trim() !== "") root.refine(refineInput.text)
-              else root.replaceSelection()
+              else root.acceptResult()
               event.accepted = true
             } else if (ctrl && event.key === Qt.Key_R) {
               root.regenerate()
               event.accepted = true
             } else if (ctrl && event.key === Qt.Key_Z && refineInput.text === "") {
               root.undoStep()
+              event.accepted = true
+            } else if (root.options.length > 1 && (event.key === Qt.Key_Down || event.key === Qt.Key_Up)) {
+              root.moveOption(event.key === Qt.Key_Down ? 1 : -1)
+              event.accepted = true
+            } else if (ctrl && root.options.length > 1 && event.key >= Qt.Key_1 && event.key <= Qt.Key_9) {
+              root.copyOption(event.key - Qt.Key_1)
               event.accepted = true
             }
           }
@@ -1116,7 +1488,8 @@ Item {
             Layout.fillWidth: true
             textFormat: Text.PlainText
             text: root.mode === "result"
-              ? (root.busy ? "" : "Enter replace  ·  Esc back")
+              ? (root.busy ? "" : (root.options.length > 1 ? "Ctrl+1-" + Math.min(root.options.length, 9) + " copy  ·  ↑↓ pick  ·  " : "")
+                + (root.copyMode ? "Enter copy" : "Enter replace") + "  ·  Esc back")
               : "Enter to submit  ·  Esc to close"
             color: root.foreground
             opacity: 0.55
@@ -1125,9 +1498,27 @@ Item {
             elide: Text.ElideRight
           }
 
+          Dropdown {
+            visible: root.mode === "actions" && root.configModels.length > 0
+            showLabel: false
+            implicitWidth: Style.space(200)
+            value: root.defaultModelId
+            options: root.configModels.map(function(m) { return { value: String(m.id), label: String(m.label || m.id) } })
+            foreground: root.foreground
+            onChanged: function(value) { root.useModel(value) }
+          }
+
+          Button {
+            visible: root.mode === "actions" && root.usesProfile
+            text: "Profile"
+            foreground: root.foreground
+            onClicked: root.openProfile("actions")
+          }
+
           Button {
             visible: root.mode === "actions"
-            text: "Model: " + root.currentModelLabel()
+            text: "Options"
+            tooltipText: "Ctrl+,"
             foreground: root.foreground
             onClicked: root.openSettings()
           }
@@ -1151,14 +1542,16 @@ Item {
           Button {
             visible: root.mode === "result" && !root.busy && root.resultText !== ""
             text: "Copy"
+            selected: root.copyMode
             foreground: root.foreground
+            accent: Color.accent
             onClicked: root.copyResult()
           }
 
           Button {
             visible: root.mode === "result" && !root.busy && root.resultText !== ""
             text: "Replace"
-            selected: true
+            selected: !root.copyMode
             foreground: root.foreground
             accent: Color.accent
             onClicked: root.replaceSelection()
