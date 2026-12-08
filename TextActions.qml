@@ -25,7 +25,11 @@ Item {
   property int selectedIndex: 0
   property string mode: "actions" // actions | result
   property bool busy: false
-  property string resultText: ""
+  property var steps: []
+  property var pendingStep: null
+  property bool pendingReplace: false
+  readonly property var lastStep: root.steps.length > 0 ? root.steps[root.steps.length - 1] : null
+  readonly property string resultText: root.lastStep ? root.lastStep.output : ""
   property string errorText: ""
   property bool stagedSelection: false
 
@@ -79,7 +83,7 @@ Item {
     root.selectedIndex = 0
     root.mode = "actions"
     root.busy = false
-    root.resultText = ""
+    root.steps = []
     root.errorText = ""
     root.refilter()
     root.opened = true
@@ -132,37 +136,89 @@ Item {
     }
   }
 
-  function runAction(id) {
+  // A run is one step: { input, output, action, instruction }. The first step
+  // works on the selection; follow-ups work on the current result. Undo pops a
+  // step, regenerate re-runs the last one on the same input.
+  function actionLabel(id) {
+    for (var i = 0; i < root.allActions.length; i++)
+      if (root.allActions[i].id === id) return String(root.allActions[i].label)
+    return id
+  }
+
+  function startStep(step, replaceLast) {
+    if (root.busy) return
     root.mode = "result"
     root.busy = true
-    root.resultText = ""
     root.errorText = ""
+    root.pendingStep = step
+    root.pendingReplace = replaceLast
+    var first = root.steps.length === 0 || (replaceLast && root.steps.length === 1)
     var args = [root.scriptPath, "run"]
-    if (root.stagedSelection) args.push("--staged")
-    args.push("--action"); args.push(id)
-    if (!root.stagedSelection) { args.push("--"); args.push(root.selectedText) }
+    if (step.action !== "") { args.push("--action"); args.push(step.action) }
+    else args.push("--custom")
+    var payload = step.action === "" ? step.instruction + "\n" : ""
+    if (first && root.stagedSelection) {
+      args.push("--staged")
+    } else {
+      // Follow-ups send their input over stdin, never on the command line.
+      args.push("--stdin")
+      payload += step.input
+    }
+    runProc.payload = payload
+    runProc.stdinEnabled = true
     runProc.command = args
     runProc.running = true
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    Qt.callLater(function() { refineInput.forceActiveFocus() })
+  }
+
+  function finishStep(output) {
+    var step = root.pendingStep
+    step.output = output
+    var list = root.steps.slice()
+    if (root.pendingReplace && list.length > 0) list[list.length - 1] = step
+    else list.push(step)
+    root.steps = list
+  }
+
+  function runAction(id) {
+    root.steps = []
+    root.startStep({ input: root.selectedText, output: "", action: id, instruction: "" }, false)
   }
 
   function runCustom(instruction) {
-    root.mode = "result"
-    root.busy = true
-    root.resultText = ""
+    root.steps = []
+    root.startStep({ input: root.selectedText, output: "", action: "", instruction: instruction }, false)
+  }
+
+  function followUp(id) {
+    if (root.resultText === "") return
+    root.startStep({ input: root.resultText, output: "", action: id, instruction: "" }, false)
+  }
+
+  function refine(instruction) {
+    if (root.resultText === "" || instruction.trim() === "") return
+    refineInput.text = ""
+    root.startStep({ input: root.resultText, output: "", action: "", instruction: instruction.trim() }, false)
+  }
+
+  function regenerate() {
+    if (root.busy || root.steps.length === 0) return
+    var last = root.steps[root.steps.length - 1]
+    root.startStep({ input: last.input, output: "", action: last.action, instruction: last.instruction }, true)
+  }
+
+  function undoStep() {
+    if (root.busy || root.steps.length < 2) return
+    root.steps = root.steps.slice(0, -1)
     root.errorText = ""
-    var args = [root.scriptPath, "run"]
-    if (root.stagedSelection) args.push("--staged")
-    args.push("--custom")
-    if (!root.stagedSelection) { args.push("--"); args.push(root.selectedText) }
-    runProc.instruction = instruction
-    runProc.command = args
-    runProc.running = true
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    stageProc.payload = root.resultText
+    stageProc.stdinEnabled = true
+    stageProc.running = true
   }
 
   function backToActions() {
     if (root.busy) return
+    root.steps = []
     root.mode = "actions"
     Qt.callLater(function() { input.forceActiveFocus() })
   }
@@ -337,17 +393,17 @@ Item {
 
   Process {
     id: runProc
-    property string instruction: ""
+    property string payload: ""
+    property string output: ""
     stdinEnabled: true
     onStarted: {
-      if (runProc.instruction !== "") {
-        write(runProc.instruction + "\n")
-        runProc.instruction = ""
-      }
+      if (runProc.payload !== "") write(runProc.payload)
+      runProc.payload = ""
+      runProc.stdinEnabled = false
     }
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.resultText = text.slice(0, root.maxText)
+      onStreamFinished: runProc.output = text.slice(0, root.maxText)
     }
     stderr: StdioCollector {
       waitForEnd: true
@@ -355,10 +411,22 @@ Item {
     }
     onExited: function(exitCode) {
       root.busy = false
-      if (exitCode !== 0) {
-        if (root.errorText === "") root.errorText = "Request failed"
-        root.resultText = ""
-      }
+      if (exitCode === 0 && runProc.output !== "") root.finishStep(runProc.output)
+      else if (root.errorText === "") root.errorText = "Request failed"
+      runProc.output = ""
+    }
+  }
+
+  // After an undo, makes the shown result the one paste/copy use.
+  Process {
+    id: stageProc
+    property string payload: ""
+    stdinEnabled: true
+    command: [root.scriptPath, "stage-result"]
+    onStarted: {
+      write(stageProc.payload)
+      stageProc.payload = ""
+      stageProc.stdinEnabled = false
     }
   }
 
@@ -453,23 +521,6 @@ Item {
       padding: root.contentMargin
 
       MouseArea { anchors.fill: parent; onClicked: {} }
-
-      // Result mode has no text field to hold focus, so this catches the keys.
-      Item {
-        id: keyCatcher
-        anchors.fill: parent
-        focus: root.mode === "result"
-        Keys.priority: Keys.BeforeItem
-        Keys.onPressed: function(event) {
-          if (event.key === Qt.Key_Escape) {
-            root.backToActions()
-            event.accepted = true
-          } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-            root.replaceSelection()
-            event.accepted = true
-          }
-        }
-      }
 
       // --- Settings: manage models ------------------------------------
       ColumnLayout {
@@ -981,16 +1032,78 @@ Item {
 
           Text {
             id: resultBody
-            readonly property string diff: root.busy || root.errorText !== "" ? ""
-              : root.diffHtml(root.selectedText, root.resultText)
+            // Marks what the last step changed in its own input.
+            readonly property string diff: root.busy || !root.lastStep ? ""
+              : root.diffHtml(root.lastStep.input, root.resultText)
             width: resultPane.width
             textFormat: diff !== "" ? Text.RichText : Text.PlainText
-            text: root.busy ? "Working…"
-              : (root.errorText !== "" ? root.errorText : (diff !== "" ? diff : root.resultText))
-            color: root.errorText !== "" ? Color.urgent : root.foreground
+            text: root.busy ? "Working…" : (diff !== "" ? diff : root.resultText)
+            color: root.foreground
             font.family: root.fontFamily
             font.pixelSize: Style.font.body
             wrapMode: Text.WordWrap
+          }
+        }
+
+        Text {
+          Layout.fillWidth: true
+          visible: root.mode === "result" && !root.busy && root.errorText !== ""
+          textFormat: Text.PlainText
+          text: root.errorText
+          color: Color.urgent
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+          maximumLineCount: 4
+          elide: Text.ElideRight
+        }
+
+        // Follow-ups run an action on the current result.
+        Flow {
+          Layout.fillWidth: true
+          visible: root.mode === "result" && root.resultText !== ""
+          spacing: Style.space(4)
+          Repeater {
+            model: root.allActions
+            delegate: Button {
+              required property var modelData
+              text: (modelData.icon ? modelData.icon + " " : "") + modelData.label
+              fontSize: Style.font.caption
+              bordered: true
+              foreground: root.foreground
+              opacity: root.busy ? 0.5 : 1
+              onClicked: root.followUp(modelData.id)
+            }
+          }
+        }
+
+        TextField {
+          id: refineInput
+          Layout.fillWidth: true
+          visible: root.mode === "result"
+          focus: root.mode === "result"
+          placeholderText: root.resultText !== ""
+            ? "Anything else? Type an instruction, Enter to apply"
+            : "Esc to go back"
+          font.family: root.fontFamily
+          foreground: root.foreground
+          Keys.priority: Keys.BeforeItem
+          Keys.onPressed: function(event) {
+            var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
+            if (event.key === Qt.Key_Escape) {
+              root.backToActions()
+              event.accepted = true
+            } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+              if (refineInput.text.trim() !== "") root.refine(refineInput.text)
+              else root.replaceSelection()
+              event.accepted = true
+            } else if (ctrl && event.key === Qt.Key_R) {
+              root.regenerate()
+              event.accepted = true
+            } else if (ctrl && event.key === Qt.Key_Z && refineInput.text === "") {
+              root.undoStep()
+              event.accepted = true
+            }
           }
         }
 
@@ -1003,12 +1116,13 @@ Item {
             Layout.fillWidth: true
             textFormat: Text.PlainText
             text: root.mode === "result"
-              ? (root.busy ? "" : "Enter to replace  ·  Esc to go back")
+              ? (root.busy ? "" : "Enter replace  ·  Esc back")
               : "Enter to submit  ·  Esc to close"
             color: root.foreground
             opacity: 0.55
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
+            elide: Text.ElideRight
           }
 
           Button {
@@ -1016,6 +1130,22 @@ Item {
             text: "Model: " + root.currentModelLabel()
             foreground: root.foreground
             onClicked: root.openSettings()
+          }
+
+          Button {
+            visible: root.mode === "result" && !root.busy && root.steps.length > 1
+            text: "Undo"
+            tooltipText: "Ctrl+Z"
+            foreground: root.foreground
+            onClicked: root.undoStep()
+          }
+
+          Button {
+            visible: root.mode === "result" && !root.busy && root.steps.length > 0
+            text: "Regenerate"
+            tooltipText: "Ctrl+R"
+            foreground: root.foreground
+            onClicked: root.regenerate()
           }
 
           Button {

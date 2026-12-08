@@ -365,7 +365,7 @@ chat() {
 # --- commands ----------------------------------------------------------
 
 cmd_run() {
-  local kind="" action_id="" model_id="" text="" instruction="" staged=0 sys response result err
+  local kind="" action_id="" model_id="" text="" instruction="" staged=0 from_stdin=0 sys response result err
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -374,13 +374,21 @@ cmd_run() {
       --model) model_id="${2:?--model needs an id}"; shift 2 ;;
       --instruction) instruction="${2:?--instruction needs a value}"; shift 2 ;;
       --staged) staged=1; shift ;;
+      --stdin) from_stdin=1; shift ;;
       --) shift; text="${1-}"; shift || true ;;
       *) text="${1-}"; shift ;;
     esac
   done
 
+  # --stdin: the text arrives on stdin (after the instruction line for
+  # --custom), so a follow-up on a result never puts it on the command line.
+  if (( from_stdin )) && [[ $kind == custom && -z $instruction ]]; then
+    IFS= read -r instruction || true
+  fi
   if (( staged )); then
     text="$(private_read "$SELECTION_FILE")"
+  elif (( from_stdin )); then
+    text="$(head -c "$MAX_SELECTION_BYTES")"
   fi
 
   case "$kind" in
@@ -435,6 +443,15 @@ cmd_copy() {
   printf '%s' "$text" | wl-copy
 }
 
+# Make stdin the current result, so paste/copy follow the overlay after an
+# undo goes back to an earlier result.
+cmd_stage_result() {
+  local text
+  text="$(head -c "$MAX_RESULT_BYTES")"
+  [[ -n $text ]] || die "no result to stage"
+  printf '%s' "$text" | private_write "$RESULT_FILE"
+}
+
 cmd_list() { jq -c '[.[] | {id, label, icon}]' "$ACTIONS_FILE"; }
 
 usage() {
@@ -444,6 +461,8 @@ Usage: text-actions <command> [args]
   toggle
   run --action <id> [--model <id>] [--staged] [-- <text>]
   run --custom [--model <id>] [--staged] [-- <text>] [--instruction <instr>]
+  run ... --stdin        # text on stdin (after the instruction line for --custom)
+  stage-result           # stdin becomes the result paste/copy use
   paste [<text>]
   copy  [<text>]
   selection
@@ -462,6 +481,7 @@ case "${1:-}" in
   run)          shift; cmd_run "$@" ;;
   paste)        shift; cmd_paste "$@" ;;
   copy)         shift; cmd_copy "$@" ;;
+  stage-result) shift; cmd_stage_result ;;
   selection)    shift; cmd_selection ;;
   capture)      shift; capture_selection ;;
   list)         shift; cmd_list ;;

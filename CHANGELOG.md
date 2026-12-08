@@ -6,6 +6,8 @@ All notable changes to this project are documented here.
 
 ### Added
 - The result screen shows what changed: added words are highlighted with the theme accent and removed words are struck through.
+- Follow-ups on the result: run any action on it, or type an instruction in the refine box. **Regenerate** (`Ctrl+R`) re-runs the last step, **Undo** (`Ctrl+Z`) goes back one step.
+- `run --stdin` takes the text on stdin, and `stage-result` sets the result that `paste`/`copy` use, so follow-ups keep text off the command line.
 
 ## [0.2.4] - 2026-09-29
 
