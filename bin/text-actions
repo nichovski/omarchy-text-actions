@@ -21,6 +21,8 @@
 #   set-model <id>               Make <id> the default model.
 #   set-fallback [<id>]          Retry on <id> when a content filter blocks.
 #   profile-save                 Save stdin as your profile text.
+#   export [--include-keys] [<file>]  Write your settings to a file for another computer.
+#   import [<file>]              Replace your settings with an exported file.
 #
 # Everything lives in one file: ~/.config/text-actions/config.json (override
 # with TEXT_ACTIONS_CONFIG). The overlay passes text as a plain argv element,
@@ -32,6 +34,7 @@ PLUGIN_ID="nichovski.text-actions"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ACTIONS_FILE="${TEXT_ACTIONS_ACTIONS:-$SCRIPT_DIR/../actions.json}"
 CONFIG_FILE="${TEXT_ACTIONS_CONFIG:-$HOME/.config/text-actions/config.json}"
+EXPORT_FILE="$HOME/text-actions-settings.json"
 EXTRA_RULE="Return only the resulting text, with no preamble, quotes or explanation."
 MAX_RESPONSE_BYTES="${TEXT_ACTIONS_MAX_RESPONSE_BYTES:-2000000}"
 MAX_RESULT_BYTES="${TEXT_ACTIONS_MAX_RESULT_BYTES:-100000}"
@@ -235,6 +238,63 @@ cmd_model_delete() {
     .models = ((.models // []) | map(select(.id != $id))) |
     if (.defaultModel // "") == $id then .defaultModel = ((.models[0].id) // "") else . end
   ' "$CONFIG_FILE" | write_config
+}
+
+# --- export / import ---------------------------------------------------
+
+# export [--include-keys] [<file>] - write the settings (models, default and
+# fallback model, profile) to a file you can copy to another computer. Literal
+# API keys are left out unless --include-keys; env var names and key commands
+# are kept, since they hold no secret themselves.
+cmd_export() {
+  local keys=0 file="$EXPORT_FILE" dir tmp stripped
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --include-keys) keys=1; shift ;;
+      *) file="$1"; shift ;;
+    esac
+  done
+  ensure_config
+  [[ ! -d $file && ! -L $file ]] || die "refusing to write $file"
+  dir="$(dirname -- "$file")"
+  [[ -d $dir ]] || die "no such folder: $dir"
+  tmp="$(mktemp "$dir/.text-actions-export.XXXXXX")" || die "cannot write to $dir"
+  if (( keys )); then
+    jq '.' "$CONFIG_FILE" > "$tmp"
+    stripped=0
+  else
+    jq '.models = [(.models // [])[] | .apiKey = ""]' "$CONFIG_FILE" > "$tmp"
+    stripped="$(jq '[(.models // [])[] | select((.apiKey // "") != "")] | length' "$CONFIG_FILE")"
+  fi
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$file"
+  printf 'Exported to %s' "$file"
+  if (( stripped > 0 )); then printf ' (%s API key(s) left out; add them on the other computer)' "$stripped"; fi
+  printf '\n'
+}
+
+# import [<file>] - replace the settings with an exported file. The current
+# settings are kept as config.json.bak. A model with no key in the file keeps
+# its key from the current settings, so re-importing never drops a key.
+cmd_import() {
+  local file="${1:-$EXPORT_FILE}" count new
+  [[ -f $file ]] || die "no settings file at $file"
+  jq -e 'type == "object" and (.models | type == "array") and all(.models[]; type == "object" and ((.id // "") | type == "string" and . != ""))' \
+    "$file" >/dev/null 2>&1 || die "$file is not a Text Actions settings file"
+  ensure_config
+  new="$(jq --slurpfile cur "$CONFIG_FILE" '
+    ([($cur[0].models // [])[] | select((.apiKey // "") != "") | {key: .id, value: .apiKey}] | from_entries) as $keys |
+    .version = 2 |
+    .models = [.models[] | if (.apiKey // "") == "" and $keys[.id] then .apiKey = $keys[.id] else . end] |
+    [.models[].id] as $ids |
+    .defaultModel = ((.defaultModel // "") as $d | if ($ids | index($d)) then $d else ($ids[0] // "") end) |
+    .fallbackModel = ((.fallbackModel // "") as $f | if ($ids | index($f)) then $f else "" end) |
+    .profile = (.profile // "")
+  ' "$file")" || die "could not read $file"
+  cp -p "$CONFIG_FILE" "$CONFIG_FILE.bak" && chmod 600 "$CONFIG_FILE.bak"
+  printf '%s\n' "$new" | write_config
+  count="$(jq '.models | length' "$CONFIG_FILE")"
+  printf 'Imported %s model(s) from %s (previous settings saved as %s.bak)\n' "$count" "$file" "$CONFIG_FILE"
 }
 
 # Print the model object to use: the given id, else the default, else the first.
@@ -570,6 +630,8 @@ Usage: text-actions <command> [args]
   set-model <id>
   set-fallback [<id>]    # model to retry on when a content filter blocks; no id clears
   profile-save           # stdin becomes your profile (context for "profile" actions)
+  export [--include-keys] [<file>]   # default ~/text-actions-settings.json, API keys left out
+  import [<file>]        # replace settings with an exported file; old ones kept as .bak
 USAGE
 }
 
@@ -589,6 +651,8 @@ case "${1:-}" in
   set-model)    shift; cmd_set_model "$@" ;;
   set-fallback) shift; cmd_set_fallback "$@" ;;
   profile-save) shift; cmd_profile_save ;;
+  export)       shift; cmd_export "$@" ;;
+  import)       shift; cmd_import "$@" ;;
   ""|-h|--help) usage ;;
   *) usage; exit 1 ;;
 esac

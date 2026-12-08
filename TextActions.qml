@@ -55,6 +55,7 @@ Item {
   property int settingsIndex: 0
   property string editingId: ""
   property string settingsError: ""
+  property string settingsNote: "" // result of Export / Import
   property string fLabel: ""
   property string fType: "openai"
   property string fBaseUrl: ""
@@ -412,6 +413,7 @@ Item {
 
   function openSettings() {
     root.settingsError = ""
+    root.settingsNote = ""
     root.mode = "settings"
     root.reloadConfig()
   }
@@ -613,6 +615,23 @@ Item {
     }
   }
 
+  // Export / Import of the settings file (~/text-actions-settings.json), to
+  // reuse the same models and profile on another computer.
+  function transferSettings(cmd) {
+    if (transferProc.running) return
+    root.settingsError = ""
+    root.settingsNote = ""
+    transferProc.command = [root.scriptPath, cmd]
+    transferProc.running = true
+  }
+
+  Process {
+    id: transferProc
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.settingsNote = text.trim().slice(0, 1000) }
+    stderr: StdioCollector { waitForEnd: true; onStreamFinished: if (text.trim() !== "") root.settingsError = text.trim().slice(0, root.maxText) }
+    onExited: function(code) { if (code === 0) root.reloadConfig() }
+  }
+
   Process {
     id: useProc
     stderr: StdioCollector { waitForEnd: true; onStreamFinished: if (text.trim() !== "") root.settingsError = text.trim().slice(0, root.maxText) }
@@ -713,6 +732,18 @@ Item {
             onClicked: root.openProfile("settings")
           }
           Button {
+            text: "Export"
+            tooltipText: "Save models and profile to ~/text-actions-settings.json (API keys left out)"
+            foreground: root.foreground
+            onClicked: root.transferSettings("export")
+          }
+          Button {
+            text: "Import"
+            tooltipText: "Replace settings with ~/text-actions-settings.json (old ones kept as config.json.bak)"
+            foreground: root.foreground
+            onClicked: root.transferSettings("import")
+          }
+          Button {
             text: "+ Add"
             foreground: root.foreground
             accent: Color.accent
@@ -726,6 +757,18 @@ Item {
           textFormat: Text.PlainText
           text: root.settingsError
           color: Color.urgent
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+
+        Text {
+          Layout.fillWidth: true
+          visible: root.settingsNote !== ""
+          textFormat: Text.PlainText
+          text: root.settingsNote
+          color: root.foreground
+          opacity: 0.7
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           wrapMode: Text.WordWrap
