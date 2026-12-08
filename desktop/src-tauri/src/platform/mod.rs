@@ -14,7 +14,7 @@ use windows as os;
 use anyhow::{Context, Result};
 pub use os::Source;
 use std::{
-    io::{Cursor, Write},
+    io::{Cursor, Read, Write},
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
@@ -40,6 +40,79 @@ enum Payload {
         bytes: Vec<u8>,
     },
 }
+const PROBE_BYTES: usize = 4096;
+fn read_prefix(reader: impl Read) -> Result<(Vec<u8>, bool)> {
+    let mut bytes = Vec::new();
+    reader
+        .take(PROBE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let truncated = bytes.len() > PROBE_BYTES;
+    bytes.truncate(PROBE_BYTES);
+    Ok((bytes, truncated))
+}
+struct PasteOutput {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+impl From<Output> for PasteOutput {
+    fn from(output: Output) -> Self {
+        Self {
+            success: output.status.success(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        }
+    }
+}
+#[derive(Clone, PartialEq)]
+enum Stamp {
+    Unknown,
+    Sequence(u64),
+    Wayland(Payload),
+}
+fn bounded_paste(args: &[&str]) -> Result<PasteOutput> {
+    let mut child = Command::new("wl-paste")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (stdout, truncated) = read_prefix(
+        child
+            .stdout
+            .take()
+            .context("Clipboard output pipe unavailable")?,
+    )?;
+    if truncated {
+        let _ = child.kill();
+    }
+    let mut stderr = Vec::new();
+    child
+        .stderr
+        .take()
+        .context("Clipboard error pipe unavailable")?
+        .take(PROBE_BYTES as u64)
+        .read_to_end(&mut stderr)?;
+    let status = child.wait()?;
+    Ok(PasteOutput {
+        success: truncated || status.success(),
+        stdout,
+        stderr,
+    })
+}
+fn clipboard_stamp(watch: &mut Option<os::ClipboardWatch>) -> Stamp {
+    if wayland() {
+        match read_wayland(bounded_paste) {
+            Ok(Payload::Unknown) | Err(_) => Stamp::Unknown,
+            Ok(payload) => Stamp::Wayland(payload),
+        }
+    } else {
+        watch
+            .as_mut()
+            .and_then(|watch| watch.stamp().ok())
+            .map(Stamp::Sequence)
+            .unwrap_or(Stamp::Unknown)
+    }
+}
 fn text_payload(bytes: Vec<u8>) -> Payload {
     match String::from_utf8(bytes) {
         Ok(text) => Payload::Text(text),
@@ -49,9 +122,9 @@ fn text_payload(bytes: Vec<u8>) -> Payload {
         },
     }
 }
-fn read_wayland(mut paste: impl FnMut(&[&str]) -> Result<Output>) -> Result<Payload> {
+fn read_wayland(mut paste: impl FnMut(&[&str]) -> Result<PasteOutput>) -> Result<Payload> {
     let types = paste(&["--list-types"])?;
-    if !types.status.success() {
+    if !types.success {
         return Ok(
             if String::from_utf8_lossy(&types.stderr).contains("Nothing is copied") {
                 Payload::Empty
@@ -70,7 +143,7 @@ fn read_wayland(mut paste: impl FnMut(&[&str]) -> Result<Output>) -> Result<Payl
         (vec!["--type", "image/png"], true)
     } else {
         let output = paste(&["--no-newline"])?;
-        return Ok(if output.status.success() {
+        return Ok(if output.success {
             Payload::Raw {
                 bytes: output.stdout,
                 mime: None,
@@ -80,24 +153,30 @@ fn read_wayland(mut paste: impl FnMut(&[&str]) -> Result<Output>) -> Result<Payl
         });
     };
     let output = paste(&args)?;
-    anyhow::ensure!(output.status.success(), "Cannot read Wayland clipboard");
+    anyhow::ensure!(output.success, "Cannot read Wayland clipboard");
     Ok(if image {
         Payload::Image(output.stdout)
     } else {
         text_payload(output.stdout)
     })
 }
-fn restore_needed(previous: &Payload, captured: &Payload, current: &Payload) -> bool {
+fn restore_needed(
+    previous: &Payload,
+    captured: &Payload,
+    captured_stamp: &Stamp,
+    current: &Stamp,
+) -> bool {
     !matches!(previous, Payload::Unknown)
         && !matches!(captured, Payload::Unknown)
         && previous != captured
-        && current == captured
+        && !matches!(captured_stamp, Stamp::Unknown)
+        && current == captured_stamp
 }
 fn poll_clipboard(
-    previous: &Payload,
+    previous: &Stamp,
     timeout: Duration,
-    mut read: impl FnMut() -> Result<Payload>,
-) -> Result<Payload> {
+    mut read: impl FnMut() -> Result<Stamp>,
+) -> Result<Stamp> {
     let start = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(35));
@@ -106,6 +185,24 @@ fn poll_clipboard(
             return Ok(current);
         }
     }
+}
+fn captured_payload(
+    previous: &Stamp,
+    timeout: Duration,
+    mut probe: impl FnMut() -> Result<Stamp>,
+    read: impl FnOnce() -> Result<Payload>,
+) -> Result<(Payload, Stamp)> {
+    let before = poll_clipboard(previous, timeout, &mut probe)?;
+    let payload = read()?;
+    let after = probe()?;
+    Ok((
+        payload,
+        if before == after {
+            after
+        } else {
+            Stamp::Unknown
+        },
+    ))
 }
 
 #[derive(Default)]
@@ -122,7 +219,7 @@ impl Platform {
     }
     fn read(&mut self) -> Result<Payload> {
         if wayland() {
-            return read_wayland(|args| Ok(Command::new("wl-paste").args(args).output()?));
+            return read_wayland(|args| Ok(Command::new("wl-paste").args(args).output()?.into()));
         }
         let clipboard = self.clipboard()?;
         if let Ok(text) = clipboard.get_text() {
@@ -135,7 +232,11 @@ impl Platform {
                 bytes: image.bytes.into_owned(),
             });
         }
-        Ok(Payload::Unknown)
+        Ok(if os::clipboard_empty().unwrap_or(false) {
+            Payload::Empty
+        } else {
+            Payload::Unknown
+        })
     }
     fn write(&mut self, payload: &Payload) -> Result<()> {
         if matches!(payload, Payload::Unknown) {
@@ -201,13 +302,29 @@ impl Platform {
         let source = self.source.as_ref().context("No source window")?.clone();
         os::restore(&source)?;
         os::wait_modifiers()?;
-        let previous = self.read().unwrap_or(Payload::Unknown);
+        let mut watch = if wayland() {
+            None
+        } else {
+            os::ClipboardWatch::new().ok()
+        };
+        let before_snapshot = clipboard_stamp(&mut watch);
+        let mut previous = self.read().unwrap_or(Payload::Unknown);
+        let previous_stamp = clipboard_stamp(&mut watch);
+        if before_snapshot != previous_stamp {
+            previous = Payload::Unknown;
+        }
         os::key(&source, false)?;
-        let captured = poll_clipboard(&previous, Duration::from_millis(700), || self.read())?;
+        let (captured, captured_stamp) = captured_payload(
+            &previous_stamp,
+            Duration::from_millis(700),
+            || Ok(clipboard_stamp(&mut watch)),
+            || self.read(),
+        )?;
         if restore_needed(
             &previous,
             &captured,
-            &self.read().unwrap_or(Payload::Unknown),
+            &captured_stamp,
+            &clipboard_stamp(&mut watch),
         ) {
             self.write(&previous)?;
         }
@@ -258,6 +375,7 @@ pub fn overlay(source: Option<&Source>) -> Result<()> {
 pub fn source_position(source: &Source) -> (i32, i32) {
     os::position(source)
 }
+#[cfg(target_os = "linux")]
 pub fn command(program: &str, args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new(program)
         .args(args)
@@ -295,13 +413,17 @@ pub fn terminal(class: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn output(success: bool, stdout: &[u8], stderr: &[u8]) -> Output {
-        #[cfg(unix)]
-        use std::os::unix::process::ExitStatusExt;
-        #[cfg(windows)]
-        use std::os::windows::process::ExitStatusExt;
-        Output {
-            status: std::process::ExitStatus::from_raw(if success { 0 } else { 1 }),
+    #[test]
+    fn comparison_prefix_is_bounded_even_for_large_clipboards() {
+        let mut reader = Cursor::new(vec![b'x'; 1_000_000]);
+        let (prefix, truncated) = read_prefix(&mut reader).unwrap();
+        assert_eq!(prefix.len(), PROBE_BYTES);
+        assert!(truncated);
+        assert_eq!(reader.position(), PROBE_BYTES as u64 + 1);
+    }
+    fn output(success: bool, stdout: &[u8], stderr: &[u8]) -> PasteOutput {
+        PasteOutput {
+            success,
             stdout: stdout.into(),
             stderr: stderr.into(),
         }
@@ -317,43 +439,54 @@ mod tests {
     #[test]
     fn empty_clipboard_poll_waits_for_a_delayed_copy() {
         let mut reads = 0;
-        let payload = poll_clipboard(&Payload::Empty, Duration::from_secs(1), || {
-            reads += 1;
-            Ok(if reads < 3 {
-                Payload::Empty
-            } else {
-                Payload::Text("selection".into())
-            })
-        })
+        let payload = poll_clipboard(
+            &Stamp::Wayland(Payload::Empty),
+            Duration::from_secs(1),
+            || {
+                reads += 1;
+                Ok(if reads < 3 {
+                    Stamp::Wayland(Payload::Empty)
+                } else {
+                    Stamp::Wayland(Payload::Text("selection".into()))
+                })
+            },
+        )
         .unwrap();
         assert_eq!(reads, 3);
-        assert!(payload == Payload::Text("selection".into()));
+        assert!(payload == Stamp::Wayland(Payload::Text("selection".into())));
         assert!(
-            poll_clipboard(&Payload::Empty, Duration::ZERO, || Ok(Payload::Empty)).unwrap()
-                == Payload::Empty
+            poll_clipboard(&Stamp::Wayland(Payload::Empty), Duration::ZERO, || Ok(
+                Stamp::Wayland(Payload::Empty)
+            ))
+            .unwrap()
+                == Stamp::Wayland(Payload::Empty)
         );
     }
     #[test]
     fn unknown_unchanged_and_newer_clipboards_are_not_restored() {
         let text = Payload::Text("selection".into());
-        assert!(!restore_needed(&Payload::Unknown, &text, &text));
+        let stamp = Stamp::Sequence(1);
+        assert!(!restore_needed(&Payload::Unknown, &text, &stamp, &stamp));
         assert!(!restore_needed(
             &Payload::Empty,
             &Payload::Unknown,
-            &Payload::Unknown
+            &Stamp::Unknown,
+            &Stamp::Unknown
         ));
         assert!(!restore_needed(
             &Payload::Empty,
             &Payload::Empty,
-            &Payload::Empty
+            &stamp,
+            &stamp
         ));
-        assert!(!restore_needed(&text, &text, &text));
+        assert!(!restore_needed(&text, &text, &stamp, &stamp));
         assert!(!restore_needed(
             &Payload::Empty,
             &text,
-            &Payload::Text("newer copy".into())
+            &stamp,
+            &Stamp::Sequence(2)
         ));
-        assert!(restore_needed(&Payload::Empty, &text, &text));
+        assert!(restore_needed(&Payload::Empty, &text, &stamp, &stamp));
     }
     #[test]
     fn unsupported_wayland_types_and_invalid_utf8_keep_raw_bytes() {
@@ -372,7 +505,12 @@ mod tests {
                 mime: None
             }
         );
-        assert!(!restore_needed(&raw, &raw, &raw));
+        assert!(!restore_needed(
+            &raw,
+            &raw,
+            &Stamp::Sequence(1),
+            &Stamp::Sequence(1)
+        ));
         let invalid = text_payload(vec![0xff, 0xfe]);
         assert!(
             invalid
@@ -383,20 +521,31 @@ mod tests {
         );
     }
     #[test]
-    fn large_previous_text_is_not_capped_while_polling() {
+    fn polling_reads_the_final_payload_only_once() {
         let previous = Payload::Text("p".repeat(300_000));
         let mut reads = 0;
-        let selected = poll_clipboard(&previous, Duration::from_secs(1), || {
-            reads += 1;
-            Ok(if reads == 1 {
-                previous.clone()
-            } else {
-                Payload::Text("selected".into())
-            })
-        })
+        let mut full_reads = 0;
+        let (selected, stamp) = captured_payload(
+            &Stamp::Sequence(1),
+            Duration::from_secs(1),
+            || {
+                reads += 1;
+                Ok(Stamp::Sequence(if reads == 1 { 1 } else { 2 }))
+            },
+            || {
+                full_reads += 1;
+                Ok(Payload::Text("selected".into()))
+            },
+        )
         .unwrap();
-        assert_eq!(reads, 2);
-        assert!(restore_needed(&previous, &selected, &selected));
+        assert_eq!(reads, 3);
+        assert_eq!(full_reads, 1);
+        assert!(restore_needed(
+            &previous,
+            &selected,
+            &stamp,
+            &Stamp::Sequence(2)
+        ));
         assert!(matches!(previous, Payload::Text(text) if text.len() == 300_000));
     }
     #[test]

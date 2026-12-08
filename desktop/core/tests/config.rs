@@ -14,13 +14,16 @@ fn defaults_and_platform_shortcuts() {
     assert_eq!(config::default_shortcut("linux"), "Super+Alt+A");
     assert_eq!(config::default_shortcut("windows"), "Ctrl+Alt+A");
     assert_eq!(config::default_shortcut("macos"), "Cmd+Alt+A");
-    let mut config = Config::default();
+    let mut config = Config {
+        shortcut: "Ctrl+Shift+F8".into(),
+        ..Config::default()
+    };
+    assert_eq!(config.shortcut(), "Ctrl+Shift+F8");
+    config.shortcut = String::new();
     assert_eq!(
         config.shortcut(),
         config::default_shortcut(std::env::consts::OS)
     );
-    config.shortcut = "Ctrl+Shift+F8".into();
-    assert_eq!(config.shortcut(), "Ctrl+Shift+F8");
 }
 #[test]
 fn empty_model_id_is_generated_and_delete_repairs_references() {

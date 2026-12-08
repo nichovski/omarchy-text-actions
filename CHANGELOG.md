@@ -14,6 +14,7 @@ All notable changes to this project are documented here.
 - New action fields in `actions.json`: `"profile": true` (your Profile text as context, edited in a new Profile screen that shows once an action uses it), `"output": "copy"` (Enter copies), `"options": N` (N drafts to pick from, as cards) and `"variants"` (quick buttons that re-run the action with extra direction; `run --action` takes `--instruction`). New `profile-save` and `set-fallback` commands.
 
 ### Fixed
+- Desktop capture restores positively empty native clipboards and avoids repeated full-payload polling; macOS copy/paste follows the current keyboard layout, and overlays recheck focus after mapping.
 - Opening the overlay starts clean: the search box and the refine box no longer keep text from last time.
 - Leaving settings with `Esc` puts the cursor back in the search box.
 - An image in the clipboard is no longer staged as garbage text.

@@ -138,3 +138,27 @@ fn model_unknown_fields_round_trip() {
         transfer::replacement(&serde_json::to_string(&c).unwrap(), &Config::default()).unwrap();
     assert_eq!(imported.models[0].extra, c.models[0].extra);
 }
+#[test]
+fn incomplete_import_survives_replacement_save_and_load() {
+    let raw = r#"{"models":[{"id":"custom","type":"custom-provider","baseUrl":"file:///not-http","model":""},{"id":"azure","type":"azure","endpoint":"","deployment":""},{"id":"empty","baseUrl":""}]}"#;
+    let replacement = transfer::replacement(raw, &Config::default()).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.json");
+    config::save(&path, &replacement).unwrap();
+    let loaded = config::load(&path).unwrap();
+    assert_eq!(
+        serde_json::to_value(&loaded).unwrap(),
+        serde_json::to_value(&replacement).unwrap()
+    );
+    assert_eq!(loaded.models[0].kind, "custom-provider");
+    assert_eq!(loaded.models[0].base_url, "file:///not-http");
+    assert!(loaded.models[1].endpoint.is_empty());
+    assert!(loaded.models[2].base_url.is_empty());
+}
+#[test]
+fn import_requires_a_nonempty_model_id_as_the_engine_does() {
+    let error = transfer::replacement(r#"{"models":[{}]}"#, &Config::default())
+        .err()
+        .unwrap();
+    assert_eq!(error.to_string(), "Missing or duplicate model id");
+}

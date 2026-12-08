@@ -253,7 +253,7 @@ The **Desktop installers** GitHub Actions workflow builds unsigned AppImage and
 Apple silicon and Intel macOS. Download
 artifacts from a successful workflow run. They are CI artifacts, not signed
 releases. Native installer CI and interaction checks are release gates; see
-[acceptance evidence](docs/features/2026-12-08-cross-platform-desktop.md).
+[acceptance gate](docs/features/2026-12-08-cross-platform-desktop.md).
 
 On Arch/Omarchy use the AppImage, copied to the Linux filesystem, for example
 `~/Applications/`. Set its executable bit there. NTFS does not retain executable
@@ -276,11 +276,13 @@ permission. Grant it to the packaged app, then retry capture.
   the installed executable's full path if it is not on PATH. The shortcut row
   explains this and is disabled. `--toggle` also works on the initial launch.
 - Hyprland capture/paste needs `hyprctl`, `wtype`, `wl-copy` and `wl-paste`.
-  It waits 150 ms before sending the copy/paste shortcut so invocation keys can
+  It waits 250 ms before sending the copy/paste shortcut so invocation keys can
   be released. It does not depend on X11 or Xwayland. The app captures before
   showing its window and verifies
   source focus before pasting. Other Wayland compositors are not supported for
   automatic capture/paste in this version.
+  Hyprland does not expose a reliable held-modifier query here; release the
+  binding before the delay ends.
 - X11 needs a running X server and EWMH window manager. Windows uses an explicit
   terminal process/class list. Classic console copy uses Enter only after the
   console API confirms a nonempty selection; if inspection fails, use Windows
@@ -291,7 +293,8 @@ permission. Grant it to the packaged app, then retry capture.
   Wayland types are restored through the raw default representation when readable.
   An unchanged clipboard is left alone, including unsupported native formats.
   Unknown snapshots are never treated as empty or cleared. Clipboard ownership races are checked
-  with a second read, not an OS-wide lock. Avoid changing the clipboard during
+  with change markers, not an OS-wide lock. Polling uses native change counters
+  or selection notifications, and a bounded prefix on Wayland. Avoid changing the clipboard during
   capture. Capturing a screenshot with nothing selected reuses the image.
 
 The overlay closes on blur; closing its window hides it. Tray **Quit** exits.

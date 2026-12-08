@@ -42,17 +42,25 @@ the original input, including a screenshot. Copy mode follows the initial action
 - Capture snapshots the previous clipboard without applying the selection cap.
   Empty and unknown snapshots are distinct. An unchanged clipboard is not
   restored; unknown snapshots are never cleared. Supported text/images are
-  restored only if a second read still matches the captured payload. Unsupported
-  Wayland types use the raw default representation when readable.
-- Hyprland uses `hyprctl`, `wtype` and `wl-clipboard`. It waits 150 ms before
+  restored only while comparison markers still match the captured value. Native
+  emptiness is checked with Windows format counts, macOS pasteboard types and
+  X11 selection ownership. Unsupported Wayland types use the raw default
+  representation when readable.
+- Polling uses Windows/macOS change counters, X11 selection notifications and
+  a 4 KB prefix on Wayland, instead of repeatedly reading the complete payload.
+  The full payload is read once for the snapshot and once for the final capture.
+- Hyprland uses `hyprctl`, `wtype` and `wl-clipboard`. It waits 250 ms before
   synthetic input without opening an X11/Xwayland connection. Real X11 sessions
   poll modifier release. X11 copy/paste uses existing layout keycodes; Windows
-  and macOS use physical virtual keys rather than Unicode text injection.
+  uses virtual keys. macOS translates C/V using the active keyboard layout with
+  Command held, then tries the ASCII-capable layout. ANSI positions are a last
+  fallback when neither layout produces the letter.
 - The source window is saved before showing the overlay. Replacement hides,
   restores and verifies that source before pasting. Tray Open reuses a known
   source; without one it opens with empty input and performs no capture.
 - Show transitions suppress blur dismissal until mapping/focus finishes, then
-  start a fresh grace period. Close hides; tray Quit exits. Dismissal cancels
+  start a fresh grace period and schedule a focus check even when blur events
+  were suppressed during mapping. Close hides; tray Quit exits. Dismissal cancels
   requests, and generation checks reject stale completions.
 - Shortcuts are assignable in Settings. Defaults are Linux X11 `Super+Alt+A`,
   Windows `Ctrl+Alt+A`, macOS `Cmd+Alt+A`. Failed registration keeps the previous
@@ -84,8 +92,12 @@ a source, layout keycodes, startup config errors and transition completion. Core
 tests cover config compatibility, symlink replacement/export refusal, valid
 duplicate model entries, provider error detail and a timeout against a valid
 completion response. Windows CI also executes a quoted key-command test.
-The frontend tests exercise `Session.variant` with the original screenshot;
-the reset test makes no claim to execute the frontend's asynchronous failure path.
+Import tests explicitly cover replacement, save and load of incomplete models,
+and a mock request from an unknown provider type verifies OpenAI URL/auth/body.
+The macOS key lookup has a Dvorak mapping test that uses no native input.
+Frontend unit tests cover `Session.variant` with the original screenshot and
+session reset behavior. The asynchronous error branch in `main.ts:run` has no
+automated test and remains an interactive acceptance check.
 
 The installer workflow runs on Ubuntu 22.04, Windows 2022 and `macos-latest`.
 It builds the frontend before Rust tests/lint, runs full workspace tests and
@@ -104,10 +116,16 @@ requires `AppState` to be `Send + Sync` in each native workspace test run.
   Accessibility positions use points while monitor selection uses physical pixels.
 - Other Wayland compositors do not support automatic capture/paste in this version.
 - The Wayland delay gives time to release invocation keys; it cannot detect held
-  modifiers. Release the binding before copy/paste input is sent.
+  modifiers. The `hyprctl devices` response exposes layouts and lock keys, not
+  reliable depressed Ctrl/Alt/Super state. Release the binding before the 250 ms
+  delay ends.
 - Clipboard preservation is best effort, not an OS-wide lock. Unsupported native
   formats cannot be restored after a changed selection; unchanged formats are left
   alone. HTML, file lists and app-private representations are not guaranteed.
+  Identical Wayland prefixes may delay capture until the 700 ms polling limit;
+  capped markers cannot distinguish every simultaneous clipboard update. If X11
+  selection notifications are unavailable, capture still proceeds, but the prior
+  clipboard is not restored without a reliable comparison marker.
 - Windows foreground restrictions and macOS Accessibility permissions can prevent
   replacement. The result remains on the clipboard with a manual-paste error.
 - No autostart, streaming, updater, signing, notarization or release publishing.
@@ -122,7 +140,7 @@ and record model label, operation, status and visible result without credentials
    reopen, confirming a single resident instance and cleared session fields.
 2. On Hyprland with Xwayland disabled, test normal editor and terminal capture,
    copy/paste and a clipboard that starts empty. Release shortcut modifiers
-   before the 150 ms delay ends. Verify large previous text remains intact.
+   before the 250 ms delay ends. Verify large previous text remains intact.
 3. Check text/PNG clipboard restoration after capture and dismissal. Invoke with
    no selection while holding a file list or non-PNG image; it must not be cleared.
 4. Choose the Azure model, run Fix Grammar, confirm nonempty text and diff, then

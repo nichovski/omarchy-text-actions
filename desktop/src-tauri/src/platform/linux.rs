@@ -8,8 +8,74 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 use x11rb::{
     connection::Connection,
+    protocol::xfixes::{ConnectionExt as _, SelectionEventMask},
     protocol::xproto::{ConnectionExt, InputFocus},
+    rust_connection::RustConnection,
 };
+
+pub struct ClipboardWatch {
+    connection: RustConnection,
+    window: u32,
+    revision: u64,
+}
+impl ClipboardWatch {
+    pub fn new() -> Result<Self> {
+        let (connection, screen) = x11rb::connect(None)?;
+        connection.xfixes_query_version(5, 0)?.reply()?;
+        let window = connection.generate_id()?;
+        connection
+            .create_window(
+                0,
+                window,
+                connection.setup().roots[screen].root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                x11rb::protocol::xproto::WindowClass::INPUT_ONLY,
+                0,
+                &x11rb::protocol::xproto::CreateWindowAux::default(),
+            )?
+            .check()?;
+        let clipboard = connection.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
+        connection
+            .xfixes_select_selection_input(
+                window,
+                clipboard,
+                SelectionEventMask::SET_SELECTION_OWNER
+                    | SelectionEventMask::SELECTION_WINDOW_DESTROY
+                    | SelectionEventMask::SELECTION_CLIENT_CLOSE,
+            )?
+            .check()?;
+        Ok(Self {
+            connection,
+            window,
+            revision: 0,
+        })
+    }
+    pub fn stamp(&mut self) -> Result<u64> {
+        self.connection.get_input_focus()?.reply()?;
+        while let Some(event) = self.connection.poll_for_event()? {
+            if matches!(event, x11rb::protocol::Event::XfixesSelectionNotify(_)) {
+                self.revision = self.revision.wrapping_add(1);
+            }
+        }
+        Ok(self.revision)
+    }
+}
+impl Drop for ClipboardWatch {
+    fn drop(&mut self) {
+        let _ = self.connection.destroy_window(self.window);
+        let _ = self.connection.flush();
+    }
+}
+pub fn clipboard_empty() -> Result<bool> {
+    let (connection, _) = x11rb::connect(None)?;
+    let clipboard = connection.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
+    let owner = connection.get_selection_owner(clipboard)?.reply()?.owner;
+    Ok(owner == x11rb::NONE)
+}
 
 #[derive(Clone)]
 pub struct Source {
@@ -130,7 +196,7 @@ pub fn restore(source: &Source) -> Result<()> {
 }
 pub fn wait_modifiers() -> Result<()> {
     if wayland() {
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(250));
         return Ok(());
     }
     let (conn, screen) = x11rb::connect(None).context("Cannot check released X11 modifiers")?;

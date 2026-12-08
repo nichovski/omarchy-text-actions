@@ -8,11 +8,14 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HWND, RECT},
+    Foundation::{CloseHandle, GetLastError, SetLastError, HWND, RECT},
     System::{
         Console::{
             AttachConsole, FreeConsole, GetConsoleSelectionInfo, CONSOLE_SELECTION_INFO,
             CONSOLE_SELECTION_NOT_EMPTY,
+        },
+        DataExchange::{
+            CloseClipboard, CountClipboardFormats, GetClipboardSequenceNumber, OpenClipboard,
         },
         Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION},
     },
@@ -26,6 +29,31 @@ use windows_sys::Win32::{
         },
     },
 };
+pub struct ClipboardWatch;
+impl ClipboardWatch {
+    pub fn new() -> Result<Self> {
+        Ok(Self)
+    }
+    pub fn stamp(&mut self) -> Result<u64> {
+        let revision = unsafe { GetClipboardSequenceNumber() };
+        anyhow::ensure!(revision != 0, "Clipboard sequence is unavailable");
+        Ok(revision.into())
+    }
+}
+pub fn clipboard_empty() -> Result<bool> {
+    unsafe {
+        anyhow::ensure!(
+            OpenClipboard(std::ptr::null_mut()) != 0,
+            "Cannot inspect clipboard formats"
+        );
+        SetLastError(0);
+        let count = CountClipboardFormats();
+        let error = GetLastError();
+        CloseClipboard();
+        anyhow::ensure!(count != 0 || error == 0, "Cannot count clipboard formats");
+        Ok(count == 0)
+    }
+}
 #[derive(Clone)]
 pub struct Source {
     id: isize,

@@ -96,6 +96,31 @@ impl Drop for ShowTransition<'_> {
 fn lock_error<T>(_: std::sync::PoisonError<T>) -> anyhow::Error {
     anyhow::anyhow!("Application state lock failed")
 }
+fn blur_should_dismiss(state: &AppState, at: Instant, visible: bool, focused: bool) -> bool {
+    state.transition.lock().is_ok_and(|current| *current == at)
+        && !state.transitioning.load(Ordering::SeqCst)
+        && visible
+        && !focused
+}
+fn schedule_blur_check(app: &tauri::AppHandle) {
+    let at = app.state::<AppState>().transition.lock().map(|at| *at).ok();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(at) = at {
+            tokio::time::sleep(Duration::from_millis(450).saturating_sub(at.elapsed())).await;
+            if let Some(window) = app.get_webview_window("main") {
+                if blur_should_dismiss(
+                    &app.state::<AppState>(),
+                    at,
+                    window.is_visible().unwrap_or(false),
+                    window.is_focused().unwrap_or(true),
+                ) {
+                    let _ = dismiss(&app);
+                }
+            }
+        }
+    });
+}
 fn dismiss(app: &tauri::AppHandle) -> Result<()> {
     let state = app.state::<AppState>();
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -114,7 +139,7 @@ fn show(app: &tauri::AppHandle, screen: &str) -> Result<()> {
         .context("Overlay unavailable")?;
     let state = app.state::<AppState>();
     state.transitioning.store(true, Ordering::SeqCst);
-    let _transition = ShowTransition(&state);
+    let transition = ShowTransition(&state);
     *state.screen.lock().map_err(lock_error)? = screen.into();
     *state.transition.lock().map_err(lock_error)? = Instant::now();
     let source = state.platform.lock().map_err(lock_error)?.source.clone();
@@ -145,6 +170,8 @@ fn show(app: &tauri::AppHandle, screen: &str) -> Result<()> {
         *state.error.lock().map_err(lock_error)? = error.to_string();
     }
     app.emit("overlay-session", snapshot(app)?)?;
+    drop(transition);
+    schedule_blur_check(app);
     Ok(())
 }
 fn toggle(app: tauri::AppHandle, from_tray: bool) {
@@ -343,27 +370,7 @@ fn cli() -> Result<()> {
                     if app.state::<AppState>().transitioning.load(Ordering::SeqCst) {
                         return;
                     }
-                    let app = app.clone();
-                    let window = window.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let at = app.state::<AppState>().transition.lock().map(|at| *at).ok();
-                        if let Some(at) = at {
-                            tokio::time::sleep(
-                                Duration::from_millis(450).saturating_sub(at.elapsed()),
-                            )
-                            .await;
-                            let state = app.state::<AppState>();
-                            let unchanged =
-                                state.transition.lock().is_ok_and(|current| *current == at);
-                            if unchanged
-                                && !state.transitioning.load(Ordering::SeqCst)
-                                && window.is_visible().unwrap_or(false)
-                                && !window.is_focused().unwrap_or(true)
-                            {
-                                let _ = dismiss(&app);
-                            }
-                        }
-                    });
+                    schedule_blur_check(app);
                 }
                 _ => {}
             }
@@ -374,6 +381,18 @@ fn cli() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn completed_show_checks_unfocused_windows_and_ignores_stale_checks() {
+        let state = AppState::default();
+        state.transitioning.store(true, Ordering::SeqCst);
+        drop(ShowTransition(&state));
+        let at = *state.transition.lock().unwrap();
+        assert!(blur_should_dismiss(&state, at, true, false));
+        assert!(!blur_should_dismiss(&state, at, true, true));
+        assert!(!blur_should_dismiss(&state, at, false, false));
+        *state.transition.lock().unwrap() = at + Duration::from_millis(1);
+        assert!(!blur_should_dismiss(&state, at, true, false));
+    }
     #[test]
     fn malformed_settings_are_reported_on_settings_screen() {
         let state = AppState::default();

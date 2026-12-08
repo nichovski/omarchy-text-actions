@@ -37,6 +37,24 @@ fn config(m: Model) -> Config {
     }
 }
 #[tokio::test]
+async fn custom_provider_uses_openai_url_authentication_and_body() {
+    let server = MockServer::start().await;
+    let mut model = model(&format!("{}/v1", server.uri()));
+    model.kind = "custom-provider".into();
+    Mock::given(method("POST")).and(path("/v1/chat/completions")).and(header("authorization", "Bearer test-key"))
+        .and(body_json(json!({"model":"chat","messages":[{"role":"system","content":"Apply this instruction to the text the user provides: Improve. Return only the resulting text, with no preamble, quotes or explanation."},{"role":"user","content":"Text"}]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"choices":[{"message":{"content":"Done"}}]}))).expect(1).mount(&server).await;
+    assert_eq!(
+        Provider::new()
+            .unwrap()
+            .run(&config(model), &[], &request())
+            .await
+            .unwrap()
+            .text,
+        "Done"
+    );
+}
+#[tokio::test]
 async fn openai_url_auth_and_exact_body() {
     let server = MockServer::start().await;
     let m = model(&format!("{}/v1/", server.uri()));
