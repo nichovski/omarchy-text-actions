@@ -181,6 +181,63 @@ Item {
     root.dismiss()
   }
 
+  // --- diff ------------------------------------------------------------
+
+  // Words and single punctuation marks, each with its trailing whitespace, so
+  // "must" -> "must." marks only the ".". QML's JS engine has no \p{L}, so
+  // letters are ASCII words plus Latin accents, Greek and Cyrillic.
+  function tokenize(s) {
+    return String(s).match(/\s+|[\wÀ-ɏͰ-ϿЀ-ԯ]+\s*|[^\s\wÀ-ɏͰ-ϿЀ-ԯ]\s*/g) || []
+  }
+
+  function escapeHtml(s) {
+    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/\n/g, "<br>")
+  }
+
+  // Rich text of the result with added words highlighted and removed words
+  // struck through. Returns "" when there is nothing useful to show (no
+  // original text, no change, or too long for the O(n*m) table).
+  function diffHtml(before, after) {
+    if (before === "" || after === "" || before === after) return ""
+    var a = root.tokenize(before), b = root.tokenize(after)
+    var n = a.length, m = b.length
+    if (n * m > 4000000) return ""
+
+    // Tokens compare without their trailing whitespace, so a changed space
+    // or line break does not mark the word before it.
+    var ka = a.map(function(t) { return t.trim() }), kb = b.map(function(t) { return t.trim() })
+
+    // lcs[i][j] = length of the longest common run of a[i..] and b[j..].
+    var lcs = new Array(n + 1)
+    for (var i = 0; i <= n; i++) lcs[i] = new Int32Array(m + 1)
+    for (i = n - 1; i >= 0; i--)
+      for (var j = m - 1; j >= 0; j--)
+        lcs[i][j] = ka[i] === kb[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1])
+
+    // Only the visible part of a token is marked; its whitespace stays plain.
+    function mark(t, open, close) {
+      var word = t.replace(/\s+$/, "")
+      return (word !== "" ? open + root.escapeHtml(word) + close : "") + root.escapeHtml(t.slice(word.length))
+    }
+
+    var add = '<span style="background-color:' + Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.3).toString() + '">'
+    var del = '<s style="color:' + Color.urgent.toString() + '">'
+    var out = ""
+    i = 0; j = 0
+    while (i < n || j < m) {
+      if (i < n && j < m && ka[i] === kb[j]) {
+        out += root.escapeHtml(b[j]); i++; j++
+      } else if (i < n && (j >= m || lcs[i + 1][j] >= lcs[i][j + 1])) {
+        if (ka[i] !== "") out += mark(a[i].replace(/\s+$/, " "), del, "</s>")
+        i++
+      } else {
+        out += mark(b[j], add, "</span>"); j++
+      }
+    }
+    return '<span style="white-space:pre-wrap">' + out + '</span>'
+  }
+
   // --- settings --------------------------------------------------------
 
   function currentModelLabel() {
@@ -924,10 +981,12 @@ Item {
 
           Text {
             id: resultBody
+            readonly property string diff: root.busy || root.errorText !== "" ? ""
+              : root.diffHtml(root.selectedText, root.resultText)
             width: resultPane.width
-            textFormat: Text.PlainText
+            textFormat: diff !== "" ? Text.RichText : Text.PlainText
             text: root.busy ? "Working…"
-              : (root.errorText !== "" ? root.errorText : root.resultText)
+              : (root.errorText !== "" ? root.errorText : (diff !== "" ? diff : root.resultText))
             color: root.errorText !== "" ? Color.urgent : root.foreground
             font.family: root.fontFamily
             font.pixelSize: Style.font.body
