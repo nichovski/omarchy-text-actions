@@ -1,0 +1,1 @@
+{ "$schema": "../gen/schemas/desktop-schema.json", "identifier": "main", "description": "Main overlay only; native operations are Rust commands", "windows": ["main"], "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"] }

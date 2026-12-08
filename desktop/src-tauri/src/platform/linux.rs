@@ -1,0 +1,266 @@
+use super::{command, terminal, wayland};
+use anyhow::{Context, Result};
+use enigo::{
+    Direction::{Click, Press, Release},
+    Enigo, Key, Keyboard, Settings,
+};
+use serde_json::Value;
+use std::time::{Duration, Instant};
+use x11rb::{
+    connection::Connection,
+    protocol::xproto::{ConnectionExt, InputFocus},
+};
+
+#[derive(Clone)]
+pub struct Source {
+    pub id: String,
+    class: String,
+    x: i32,
+    y: i32,
+    monitor: Option<i64>,
+}
+fn hypr_active() -> Result<Value> {
+    Ok(serde_json::from_slice(&command(
+        "hyprctl",
+        &["activewindow", "-j"],
+    )?)?)
+}
+pub fn active() -> Result<Source> {
+    if wayland() {
+        anyhow::ensure!(
+            std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some(),
+            "Selection capture requires Hyprland on Wayland"
+        );
+        let value = hypr_active()?;
+        let id = value["address"]
+            .as_str()
+            .filter(|s| *s != "0x0" && !s.is_empty())
+            .context("No active source window")?
+            .into();
+        return Ok(Source {
+            id,
+            monitor: value["monitor"].as_i64(),
+            class: value["class"].as_str().unwrap_or_default().into(),
+            x: value["at"][0].as_i64().unwrap_or_default() as i32,
+            y: value["at"][1].as_i64().unwrap_or_default() as i32,
+        });
+    }
+    let (conn, screen) = x11rb::connect(None)?;
+    let atom = conn
+        .intern_atom(false, b"_NET_ACTIVE_WINDOW")?
+        .reply()?
+        .atom;
+    let property = conn
+        .get_property(
+            false,
+            conn.setup().roots[screen].root,
+            atom,
+            x11rb::protocol::xproto::AtomEnum::WINDOW,
+            0,
+            1,
+        )?
+        .reply()?;
+    let id = property
+        .value32()
+        .and_then(|mut v| v.next())
+        .filter(|id| *id != 0)
+        .context("No active source window")?;
+    let class = conn
+        .get_property(
+            false,
+            id,
+            x11rb::protocol::xproto::AtomEnum::WM_CLASS,
+            x11rb::protocol::xproto::AtomEnum::STRING,
+            0,
+            1024,
+        )?
+        .reply()?;
+    let class = String::from_utf8_lossy(&class.value)
+        .split('\0')
+        .rfind(|s| !s.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    let coords = conn
+        .translate_coordinates(id, conn.setup().roots[screen].root, 0, 0)?
+        .reply()?;
+    Ok(Source {
+        id: id.to_string(),
+        monitor: None,
+        class,
+        x: coords.dst_x.into(),
+        y: coords.dst_y.into(),
+    })
+}
+pub fn same_source(source: &Source) -> Result<bool> {
+    let current = active()?;
+    Ok(current.id == source.id && current.class == source.class)
+}
+pub fn restore(source: &Source) -> Result<()> {
+    if wayland() {
+        command(
+            "hyprctl",
+            &["dispatch", "focuswindow", &format!("address:{}", source.id)],
+        )?;
+    } else {
+        let (conn, screen) = x11rb::connect(None)?;
+        let id: u32 = source.id.parse()?;
+        let atom = conn
+            .intern_atom(false, b"_NET_ACTIVE_WINDOW")?
+            .reply()?
+            .atom;
+        let event = x11rb::protocol::xproto::ClientMessageEvent::new(32, id, atom, [2, 0, 0, 0, 0]);
+        conn.send_event(
+            false,
+            conn.setup().roots[screen].root,
+            x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_REDIRECT
+                | x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+            event,
+        )?;
+        conn.set_input_focus(InputFocus::PARENT, id, x11rb::CURRENT_TIME)?;
+        conn.flush()?;
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(700) {
+        if same_source(source)? {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    anyhow::bail!("Cannot confirm original window focus")
+}
+pub fn wait_modifiers() -> Result<()> {
+    // Xwayland exposes modifier state on Hyprland as well as native X11.
+    let (conn, _) =
+        x11rb::connect(None).context("Cannot check released modifiers (X11/Xwayland required)")?;
+    let start = Instant::now();
+    loop {
+        let state = conn
+            .query_pointer(conn.setup().roots[0].root)?
+            .reply()?
+            .mask;
+        let modifiers = x11rb::protocol::xproto::KeyButMask::SHIFT
+            | x11rb::protocol::xproto::KeyButMask::CONTROL
+            | x11rb::protocol::xproto::KeyButMask::MOD1
+            | x11rb::protocol::xproto::KeyButMask::MOD4;
+        if u16::from(state) & u16::from(modifiers) == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            start.elapsed() < Duration::from_secs(2),
+            "Release the shortcut modifiers and retry"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+pub fn key(source: &Source, paste: bool) -> Result<()> {
+    let key = if paste { "v" } else { "c" };
+    if wayland() {
+        let mut args = vec!["-M", "ctrl"];
+        if terminal(&source.class) {
+            args.extend(["-M", "shift"]);
+        }
+        args.extend(["-k", key]);
+        if terminal(&source.class) {
+            args.extend(["-m", "shift"]);
+        }
+        args.extend(["-m", "ctrl"]);
+        command("wtype", &args)?;
+    } else {
+        let mut enigo = Enigo::new(&Settings::default())?;
+        enigo.key(Key::Control, Press)?;
+        if terminal(&source.class) {
+            enigo.key(Key::Shift, Press)?;
+        }
+        let result = enigo.key(Key::Unicode(if paste { 'v' } else { 'c' }), Click);
+        if terminal(&source.class) {
+            enigo.key(Key::Shift, Release)?;
+        }
+        enigo.key(Key::Control, Release)?;
+        result?;
+    }
+    Ok(())
+}
+pub fn position(source: &Source) -> (i32, i32) {
+    (source.x, source.y)
+}
+pub fn overlay(source: Option<&Source>) -> Result<()> {
+    if wayland() {
+        let pid = i64::from(std::process::id());
+        let start = Instant::now();
+        let address = loop {
+            let clients: Vec<Value> =
+                serde_json::from_slice(&command("hyprctl", &["clients", "-j"])?)?;
+            if let Some(address) = clients
+                .iter()
+                .find(|c| c["pid"].as_i64() == Some(pid))
+                .and_then(|c| c["address"].as_str())
+            {
+                break address.to_string();
+            }
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_millis(700),
+                "Overlay window not yet mapped"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        command(
+            "hyprctl",
+            &["dispatch", "setfloating", &format!("address:{address}")],
+        )?;
+        let monitors: Vec<Value> =
+            serde_json::from_slice(&command("hyprctl", &["monitors", "-j"])?)?;
+        let monitor =
+            monitors
+                .iter()
+                .find(|monitor| match source.and_then(|source| source.monitor) {
+                    Some(id) => monitor["id"].as_i64() == Some(id),
+                    None => monitor["focused"].as_bool().unwrap_or(false),
+                });
+        if let Some(monitor) = monitor {
+            let scale = monitor["scale"]
+                .as_f64()
+                .filter(|scale| *scale > 0.0)
+                .unwrap_or(1.0);
+            let mut width = monitor["width"].as_f64().unwrap_or(640.0);
+            let mut height = monitor["height"].as_f64().unwrap_or(560.0);
+            if monitor["transform"].as_u64().unwrap_or(0) % 2 == 1 {
+                std::mem::swap(&mut width, &mut height);
+            }
+            let width = (width / scale) as i64;
+            let height = (height / scale) as i64;
+            let w = width.min(640);
+            let h = height.min(560);
+            let x = monitor["x"].as_i64().unwrap_or(0) + (width - w) / 2;
+            let y = monitor["y"].as_i64().unwrap_or(0) + (height - h) / 2;
+            command(
+                "hyprctl",
+                &[
+                    "dispatch",
+                    "resizewindowpixel",
+                    &format!("exact {w} {h},address:{address}"),
+                ],
+            )?;
+            command(
+                "hyprctl",
+                &[
+                    "dispatch",
+                    "movewindowpixel",
+                    &format!("exact {x} {y},address:{address}"),
+                ],
+            )?;
+        }
+        command(
+            "hyprctl",
+            &["dispatch", "focuswindow", &format!("address:{address}")],
+        )?;
+        command(
+            "hyprctl",
+            &["dispatch", "alterzorder", &format!("top,address:{address}")],
+        )?;
+        anyhow::ensure!(
+            hypr_active()?["address"].as_str() == Some(&address),
+            "Hyprland did not focus the overlay"
+        );
+    }
+    Ok(())
+}
