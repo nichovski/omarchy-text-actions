@@ -541,6 +541,13 @@ mod tests {
         .unwrap();
         assert_eq!(reads, 3);
         assert!(stamp == Stamp::Wayland(Payload::Text("selection".into())));
+        let stamp = poll_clipboard(
+            &Stamp::Wayland(Payload::Empty),
+            Duration::from_millis(100),
+            |_| Ok(Stamp::Unknown),
+        )
+        .unwrap();
+        assert!(stamp == Stamp::Unknown);
     }
     #[test]
     fn empty_clipboard_poll_waits_for_a_delayed_copy() {
