@@ -5,7 +5,7 @@ All notable changes to this project are documented here.
 ## [Unreleased]
 
 ### Added
-- A separate Tauri v2 desktop app for Windows, macOS and Linux, with shared settings transfer, screenshot input, history/diff/drafts and assignable native shortcuts. Hyprland uses compositor tools without Xwayland; macOS packaging targets Apple silicon and Intel. Native installer CI and capture/paste checks remain release gates.
+- A separate Tauri v2 desktop app for Windows, macOS and Linux, with shared settings transfer, screenshot input, history/diff/drafts and assignable native shortcuts. Hyprland uses compositor tools without Xwayland; macOS packaging targets Apple silicon and Intel. Capture restores positively empty native clipboards, uses bounded polling, translates macOS copy/paste keys on the main queue and rechecks overlay focus after mapping. Native installer CI and capture/paste checks remain release gates.
 - **Export and import settings** to reuse models and profile on another computer: Export and Import buttons in settings (`~/text-actions-settings.json`), or `text-actions export [--include-keys] [<file>]` / `import [<file>]`. Literal API keys are left out unless asked for; import keeps the old settings as `config.json.bak` and keeps keys already on this computer.
 - **Screenshots as input**: with nothing selected and an image in the clipboard, the overlay sends the screenshot to the model, which reads the text from it. For a conversation thread it works on the last message, using the earlier ones as context. A screenshot blocked by a content filter is not sent to the fallback model.
 - **Fallback model**: when a provider's content filter (Azure) blocks harmless text, the fallback model (set in a model's settings, `set-fallback` in the script) answers instead, with a small note under the result. Without one, the error is short and names the category.
@@ -14,7 +14,6 @@ All notable changes to this project are documented here.
 - New action fields in `actions.json`: `"profile": true` (your Profile text as context, edited in a new Profile screen that shows once an action uses it), `"output": "copy"` (Enter copies), `"options": N` (N drafts to pick from, as cards) and `"variants"` (quick buttons that re-run the action with extra direction; `run --action` takes `--instruction`). New `profile-save` and `set-fallback` commands.
 
 ### Fixed
-- Desktop capture restores positively empty native clipboards and avoids repeated full-payload polling; macOS copy/paste follows the current keyboard layout, and overlays recheck focus after mapping.
 - Opening the overlay starts clean: the search box and the refine box no longer keep text from last time.
 - Leaving settings with `Esc` puts the cursor back in the search box.
 - An image in the clipboard is no longer staged as garbage text.

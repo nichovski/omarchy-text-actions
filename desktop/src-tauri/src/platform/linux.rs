@@ -77,6 +77,66 @@ pub fn clipboard_empty() -> Result<bool> {
     Ok(owner == x11rb::NONE)
 }
 
+pub fn clipboard_prefix(limit: usize, deadline: Instant) -> Result<Vec<u8>> {
+    let (connection, screen) = x11rb::connect(None)?;
+    let clipboard = connection.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
+    if connection.get_selection_owner(clipboard)?.reply()?.owner == x11rb::NONE {
+        return Ok(Vec::new());
+    }
+    let window = connection.generate_id()?;
+    connection
+        .create_window(
+            0,
+            window,
+            connection.setup().roots[screen].root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            x11rb::protocol::xproto::WindowClass::INPUT_ONLY,
+            0,
+            &x11rb::protocol::xproto::CreateWindowAux::default(),
+        )?
+        .check()?;
+    for name in [b"UTF8_STRING".as_slice(), b"image/png".as_slice()] {
+        let target = connection.intern_atom(false, name)?.reply()?.atom;
+        connection.convert_selection(window, clipboard, target, target, x11rb::CURRENT_TIME)?;
+        connection.flush()?;
+        loop {
+            anyhow::ensure!(Instant::now() < deadline, "Clipboard probe timed out");
+            if let Some(x11rb::protocol::Event::SelectionNotify(event)) =
+                connection.poll_for_event()?
+            {
+                if event.property == x11rb::NONE {
+                    break;
+                }
+                let data = connection
+                    .get_property(
+                        false,
+                        window,
+                        target,
+                        x11rb::protocol::xproto::AtomEnum::ANY,
+                        0,
+                        limit.div_ceil(4) as u32,
+                    )?
+                    .reply()?;
+                let incr = connection.intern_atom(false, b"INCR")?.reply()?.atom;
+                anyhow::ensure!(
+                    data.type_ != incr,
+                    "Incremental clipboard probe unavailable"
+                );
+                let mut prefix = target.to_le_bytes().to_vec();
+                let length = data.value.len() as u64 + u64::from(data.bytes_after);
+                prefix.extend_from_slice(&length.to_le_bytes());
+                prefix.extend_from_slice(&data.value[..data.value.len().min(limit)]);
+                return Ok(prefix);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    anyhow::bail!("Clipboard has no comparable text or image format")
+}
 #[derive(Clone)]
 pub struct Source {
     pub id: String,

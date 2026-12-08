@@ -84,13 +84,19 @@ fn snapshot(app: &tauri::AppHandle) -> Result<Snapshot> {
         screen,
     })
 }
-struct ShowTransition<'a>(&'a AppState);
-impl Drop for ShowTransition<'_> {
+struct ShowTransition<'a, F: FnOnce()> {
+    state: &'a AppState,
+    after_show: Option<F>,
+}
+impl<F: FnOnce()> Drop for ShowTransition<'_, F> {
     fn drop(&mut self) {
-        if let Ok(mut at) = self.0.transition.lock() {
+        if let Ok(mut at) = self.state.transition.lock() {
             *at = Instant::now();
         }
-        self.0.transitioning.store(false, Ordering::SeqCst);
+        self.state.transitioning.store(false, Ordering::SeqCst);
+        if let Some(after_show) = self.after_show.take() {
+            after_show();
+        }
     }
 }
 fn lock_error<T>(_: std::sync::PoisonError<T>) -> anyhow::Error {
@@ -139,7 +145,10 @@ fn show(app: &tauri::AppHandle, screen: &str) -> Result<()> {
         .context("Overlay unavailable")?;
     let state = app.state::<AppState>();
     state.transitioning.store(true, Ordering::SeqCst);
-    let transition = ShowTransition(&state);
+    let mut transition = ShowTransition {
+        state: &state,
+        after_show: None,
+    };
     *state.screen.lock().map_err(lock_error)? = screen.into();
     *state.transition.lock().map_err(lock_error)? = Instant::now();
     let source = state.platform.lock().map_err(lock_error)?.source.clone();
@@ -163,6 +172,7 @@ fn show(app: &tauri::AppHandle, screen: &str) -> Result<()> {
         }
     }
     window.show()?;
+    transition.after_show = Some(|| schedule_blur_check(app));
     if let Err(error) = window.set_focus() {
         *state.error.lock().map_err(lock_error)? = format!("Cannot focus overlay: {error}");
     }
@@ -171,7 +181,6 @@ fn show(app: &tauri::AppHandle, screen: &str) -> Result<()> {
     }
     app.emit("overlay-session", snapshot(app)?)?;
     drop(transition);
-    schedule_blur_check(app);
     Ok(())
 }
 fn toggle(app: tauri::AppHandle, from_tray: bool) {
@@ -385,13 +394,37 @@ mod tests {
     fn completed_show_checks_unfocused_windows_and_ignores_stale_checks() {
         let state = AppState::default();
         state.transitioning.store(true, Ordering::SeqCst);
-        drop(ShowTransition(&state));
+        drop(ShowTransition {
+            state: &state,
+            after_show: Some(|| {}),
+        });
         let at = *state.transition.lock().unwrap();
         assert!(blur_should_dismiss(&state, at, true, false));
         assert!(!blur_should_dismiss(&state, at, true, true));
         assert!(!blur_should_dismiss(&state, at, false, false));
         *state.transition.lock().unwrap() = at + Duration::from_millis(1);
         assert!(!blur_should_dismiss(&state, at, true, false));
+    }
+    #[test]
+    fn shown_transition_schedules_check_on_error_but_unshown_does_not() {
+        let state = AppState::default();
+        let checks = std::cell::Cell::new(0);
+        for shown in [false, true] {
+            state.transitioning.store(true, Ordering::SeqCst);
+            let result = (|| -> Result<()> {
+                let mut guard = ShowTransition {
+                    state: &state,
+                    after_show: None,
+                };
+                if shown {
+                    guard.after_show = Some(|| checks.set(checks.get() + 1));
+                }
+                anyhow::bail!("snapshot or emit failed")
+            })();
+            assert!(result.is_err());
+            assert_eq!(checks.get(), usize::from(shown));
+            assert!(!state.transitioning.load(Ordering::SeqCst));
+        }
     }
     #[test]
     fn malformed_settings_are_reported_on_settings_screen() {
@@ -411,7 +444,10 @@ mod tests {
         *state.transition.lock().unwrap() = Instant::now() - Duration::from_secs(2);
         state.transitioning.store(true, Ordering::SeqCst);
         {
-            let _guard = ShowTransition(&state);
+            let _guard = ShowTransition {
+                state: &state,
+                after_show: Some(|| {}),
+            };
             assert!(state.transitioning.load(Ordering::SeqCst));
         }
         assert!(!state.transitioning.load(Ordering::SeqCst));

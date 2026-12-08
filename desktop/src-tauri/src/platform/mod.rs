@@ -69,49 +69,91 @@ enum Stamp {
     Unknown,
     Sequence(u64),
     Wayland(Payload),
+    Prefix(Vec<u8>),
 }
-fn bounded_paste(args: &[&str]) -> Result<PasteOutput> {
-    let mut child = Command::new("wl-paste")
-        .args(args)
+fn probe_command(command: &mut Command, deadline: Instant) -> Result<PasteOutput> {
+    anyhow::ensure!(Instant::now() < deadline, "Clipboard probe timed out");
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let (stdout, truncated) = read_prefix(
-        child
-            .stdout
-            .take()
-            .context("Clipboard output pipe unavailable")?,
-    )?;
-    if truncated {
-        let _ = child.kill();
-    }
-    let mut stderr = Vec::new();
-    child
+    let stdout = child
+        .stdout
+        .take()
+        .context("Clipboard output pipe unavailable")?;
+    let stderr = child
         .stderr
         .take()
-        .context("Clipboard error pipe unavailable")?
-        .take(PROBE_BYTES as u64)
-        .read_to_end(&mut stderr)?;
-    let status = child.wait()?;
-    Ok(PasteOutput {
-        success: truncated || status.success(),
-        stdout,
-        stderr,
-    })
+        .context("Clipboard error pipe unavailable")?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let errors = sender.clone();
+    std::thread::spawn(move || {
+        let _ = sender.send((true, read_prefix(stdout)));
+    });
+    std::thread::spawn(move || {
+        let _ = errors.send((false, read_prefix(stderr)));
+    });
+    let result = (|| {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut truncated = false;
+        for _ in 0..2 {
+            let (is_output, bytes) = receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .context("Clipboard probe timed out")?;
+            let (bytes, capped) = bytes?;
+            if is_output {
+                stdout = bytes;
+                truncated = capped;
+            } else {
+                stderr = bytes;
+            }
+            if capped {
+                let _ = child.kill();
+            }
+        }
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(PasteOutput {
+                    success: truncated || status.success(),
+                    stdout,
+                    stderr,
+                });
+            }
+            anyhow::ensure!(Instant::now() < deadline, "Clipboard probe timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    result
 }
-fn clipboard_stamp(watch: &mut Option<os::ClipboardWatch>) -> Stamp {
+fn stamp_or_prefix(stamp: Stamp, prefix: impl FnOnce() -> Result<Vec<u8>>) -> Stamp {
+    if matches!(stamp, Stamp::Unknown) {
+        prefix().map(Stamp::Prefix).unwrap_or(Stamp::Unknown)
+    } else {
+        stamp
+    }
+}
+fn clipboard_stamp(watch: &mut Option<os::ClipboardWatch>, deadline: Instant) -> Stamp {
     if wayland() {
-        match read_wayland(bounded_paste) {
+        match read_wayland(|args| probe_command(Command::new("wl-paste").args(args), deadline)) {
             Ok(Payload::Unknown) | Err(_) => Stamp::Unknown,
             Ok(payload) => Stamp::Wayland(payload),
         }
     } else {
-        watch
+        let stamp = watch
             .as_mut()
             .and_then(|watch| watch.stamp().ok())
             .map(Stamp::Sequence)
-            .unwrap_or(Stamp::Unknown)
+            .unwrap_or(Stamp::Unknown);
+        stamp_or_prefix(stamp, || os::clipboard_prefix(PROBE_BYTES, deadline))
     }
+}
+fn probe_deadline() -> Instant {
+    Instant::now() + Duration::from_millis(100)
 }
 fn text_payload(bytes: Vec<u8>) -> Payload {
     match String::from_utf8(bytes) {
@@ -175,13 +217,15 @@ fn restore_needed(
 fn poll_clipboard(
     previous: &Stamp,
     timeout: Duration,
-    mut read: impl FnMut() -> Result<Stamp>,
+    mut read: impl FnMut(Instant) -> Result<Stamp>,
 ) -> Result<Stamp> {
-    let start = Instant::now();
+    let deadline = Instant::now() + timeout;
     loop {
-        std::thread::sleep(Duration::from_millis(35));
-        let current = read()?;
-        if current != *previous || start.elapsed() >= timeout {
+        std::thread::sleep(
+            Duration::from_millis(35).min(deadline.saturating_duration_since(Instant::now())),
+        );
+        let current = read(deadline.min(probe_deadline()))?;
+        if current != *previous || Instant::now() >= deadline {
             return Ok(current);
         }
     }
@@ -189,12 +233,12 @@ fn poll_clipboard(
 fn captured_payload(
     previous: &Stamp,
     timeout: Duration,
-    mut probe: impl FnMut() -> Result<Stamp>,
+    mut probe: impl FnMut(Instant) -> Result<Stamp>,
     read: impl FnOnce() -> Result<Payload>,
 ) -> Result<(Payload, Stamp)> {
     let before = poll_clipboard(previous, timeout, &mut probe)?;
     let payload = read()?;
-    let after = probe()?;
+    let after = probe(probe_deadline())?;
     Ok((
         payload,
         if before == after {
@@ -307,9 +351,9 @@ impl Platform {
         } else {
             os::ClipboardWatch::new().ok()
         };
-        let before_snapshot = clipboard_stamp(&mut watch);
+        let before_snapshot = clipboard_stamp(&mut watch, probe_deadline());
         let mut previous = self.read().unwrap_or(Payload::Unknown);
-        let previous_stamp = clipboard_stamp(&mut watch);
+        let previous_stamp = clipboard_stamp(&mut watch, probe_deadline());
         if before_snapshot != previous_stamp {
             previous = Payload::Unknown;
         }
@@ -317,14 +361,14 @@ impl Platform {
         let (captured, captured_stamp) = captured_payload(
             &previous_stamp,
             Duration::from_millis(700),
-            || Ok(clipboard_stamp(&mut watch)),
+            |deadline| Ok(clipboard_stamp(&mut watch, deadline)),
             || self.read(),
         )?;
         if restore_needed(
             &previous,
             &captured,
             &captured_stamp,
-            &clipboard_stamp(&mut watch),
+            &clipboard_stamp(&mut watch, probe_deadline()),
         ) {
             self.write(&previous)?;
         }
@@ -429,6 +473,48 @@ mod tests {
         }
     }
     #[test]
+    fn unavailable_markers_fall_back_to_payload_prefix_and_stop_polling() {
+        let previous = stamp_or_prefix(Stamp::Unknown, || Ok(b"previous".to_vec()));
+        let mut probes = 0;
+        let stamp = poll_clipboard(&previous, Duration::from_secs(1), |_| {
+            probes += 1;
+            Ok(stamp_or_prefix(
+                Stamp::Unknown,
+                || Ok(b"selection".to_vec()),
+            ))
+        })
+        .unwrap();
+        assert_eq!(probes, 1);
+        assert!(stamp == Stamp::Prefix(b"selection".to_vec()));
+        assert!(
+            stamp_or_prefix(Stamp::Sequence(1), || panic!("unnecessary payload probe"))
+                == Stamp::Sequence(1)
+        );
+        assert!(stamp_or_prefix(Stamp::Unknown, || anyhow::bail!("unavailable")) == Stamp::Unknown);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn stalled_probe_is_killed_at_deadline() {
+        let start = Instant::now();
+        let result = probe_command(
+            Command::new("sh").args(["-c", "exec sleep 5"]),
+            start + Duration::from_millis(50),
+        );
+        assert!(result.err().unwrap().to_string().contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn large_probe_output_is_capped_and_child_is_reaped() {
+        let output = probe_command(
+            Command::new("sh").args(["-c", "exec head -c 1000000 /dev/zero"]),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(output.success);
+        assert_eq!(output.stdout.len(), PROBE_BYTES);
+    }
+    #[test]
     fn empty_wayland_clipboard_is_observed_without_error() {
         let payload = read_wayland(|_| Ok(output(false, b"", b"Nothing is copied"))).unwrap();
         assert!(payload == Payload::Empty);
@@ -442,7 +528,7 @@ mod tests {
         let payload = poll_clipboard(
             &Stamp::Wayland(Payload::Empty),
             Duration::from_secs(1),
-            || {
+            |_| {
                 reads += 1;
                 Ok(if reads < 3 {
                     Stamp::Wayland(Payload::Empty)
@@ -455,7 +541,7 @@ mod tests {
         assert_eq!(reads, 3);
         assert!(payload == Stamp::Wayland(Payload::Text("selection".into())));
         assert!(
-            poll_clipboard(&Stamp::Wayland(Payload::Empty), Duration::ZERO, || Ok(
+            poll_clipboard(&Stamp::Wayland(Payload::Empty), Duration::ZERO, |_| Ok(
                 Stamp::Wayland(Payload::Empty)
             ))
             .unwrap()
@@ -528,7 +614,7 @@ mod tests {
         let (selected, stamp) = captured_payload(
             &Stamp::Sequence(1),
             Duration::from_secs(1),
-            || {
+            |_| {
                 reads += 1;
                 Ok(Stamp::Sequence(if reads == 1 { 1 } else { 2 }))
             },

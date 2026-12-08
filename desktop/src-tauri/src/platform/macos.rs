@@ -84,16 +84,19 @@ fn layout_keycode(source: CFTypeRef, letter: u16) -> Option<u16> {
     found
 }
 fn shortcut_keycode(paste: bool) -> u16 {
-    let letter = u16::from(if paste { b'v' } else { b'c' });
-    layout_keycode(unsafe { TISCopyCurrentKeyboardLayoutInputSource() }, letter)
-        .or_else(|| {
-            layout_keycode(
-                unsafe { TISCopyCurrentASCIICapableKeyboardLayoutInputSource() },
-                letter,
-            )
-        })
-        .unwrap_or(if paste { 9 } else { 8 })
+    dispatch2::run_on_main(move |_| {
+        let letter = u16::from(if paste { b'v' } else { b'c' });
+        layout_keycode(unsafe { TISCopyCurrentKeyboardLayoutInputSource() }, letter)
+            .or_else(|| {
+                layout_keycode(
+                    unsafe { TISCopyCurrentASCIICapableKeyboardLayoutInputSource() },
+                    letter,
+                )
+            })
+            .unwrap_or(if paste { 9 } else { 8 })
+    })
 }
+
 pub struct ClipboardWatch;
 impl ClipboardWatch {
     pub fn new() -> Result<Self> {
@@ -147,6 +150,37 @@ impl Drop for AccessibleWindow {
             CFRelease(self.0 as CFTypeRef);
         }
     }
+}
+pub fn clipboard_prefix(limit: usize, _deadline: Instant) -> Result<Vec<u8>> {
+    let board = NSPasteboard::generalPasteboard();
+    let before = board.changeCount();
+    let mut prefix = Vec::new();
+    if let Some(types) = board.types() {
+        if let Some(kind) = types.firstObject() {
+            let data = board
+                .dataForType(&kind)
+                .context("Cannot read clipboard format")?;
+            prefix.extend_from_slice(kind.to_string().as_bytes());
+            prefix.push(0);
+            prefix.extend_from_slice(&data.len().to_le_bytes());
+            let start = prefix.len();
+            let count = data.len().min(limit);
+            prefix.resize(start + count, 0);
+            if count != 0 {
+                unsafe {
+                    data.getBytes_length(
+                        std::ptr::NonNull::new(prefix[start..].as_mut_ptr().cast()).unwrap(),
+                        count,
+                    );
+                }
+            }
+        }
+    }
+    anyhow::ensure!(
+        before == board.changeCount(),
+        "Clipboard changed during probe"
+    );
+    Ok(prefix)
 }
 #[derive(Clone)]
 pub struct Source {

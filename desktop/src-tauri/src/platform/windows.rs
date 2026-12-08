@@ -15,8 +15,10 @@ use windows_sys::Win32::{
             CONSOLE_SELECTION_NOT_EMPTY,
         },
         DataExchange::{
-            CloseClipboard, CountClipboardFormats, GetClipboardSequenceNumber, OpenClipboard,
+            CloseClipboard, CountClipboardFormats, EnumClipboardFormats, GetClipboardData,
+            GetClipboardSequenceNumber, OpenClipboard,
         },
+        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
         Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION},
     },
     UI::{
@@ -52,6 +54,37 @@ pub fn clipboard_empty() -> Result<bool> {
         CloseClipboard();
         anyhow::ensure!(count != 0 || error == 0, "Cannot count clipboard formats");
         Ok(count == 0)
+    }
+}
+pub fn clipboard_prefix(limit: usize, _deadline: Instant) -> Result<Vec<u8>> {
+    unsafe {
+        anyhow::ensure!(
+            OpenClipboard(std::ptr::null_mut()) != 0,
+            "Cannot open clipboard"
+        );
+        let result = (|| {
+            SetLastError(0);
+            let format = EnumClipboardFormats(0);
+            if format == 0 {
+                anyhow::ensure!(GetLastError() == 0, "Cannot inspect clipboard formats");
+                return Ok(Vec::new());
+            }
+            let handle = GetClipboardData(format);
+            anyhow::ensure!(!handle.is_null(), "Cannot read clipboard format");
+            let length = GlobalSize(handle);
+            let pointer = GlobalLock(handle);
+            anyhow::ensure!(!pointer.is_null(), "Clipboard format is not memory-backed");
+            let mut prefix = format.to_le_bytes().to_vec();
+            prefix.extend_from_slice(&length.to_le_bytes());
+            prefix.extend_from_slice(std::slice::from_raw_parts(
+                pointer.cast::<u8>(),
+                length.min(limit),
+            ));
+            GlobalUnlock(handle);
+            Ok(prefix)
+        })();
+        CloseClipboard();
+        result
     }
 }
 #[derive(Clone)]

@@ -47,14 +47,18 @@ the original input, including a screenshot. Copy mode follows the initial action
   X11 selection ownership. Unsupported Wayland types use the raw default
   representation when readable.
 - Polling uses Windows/macOS change counters, X11 selection notifications and
-  a 4 KB prefix on Wayland, instead of repeatedly reading the complete payload.
+  a 4 KB prefix on Wayland, with native prefix probes when change markers are
+  unavailable, instead of repeatedly reading the complete payload. Each Wayland
+  probe shares a deadline of at most 100 ms, bounded by the polling deadline;
+  stalled probe children are killed and reaped.
   The full payload is read once for the snapshot and once for the final capture.
 - Hyprland uses `hyprctl`, `wtype` and `wl-clipboard`. It waits 250 ms before
   synthetic input without opening an X11/Xwayland connection. Real X11 sessions
   poll modifier release. X11 copy/paste uses existing layout keycodes; Windows
   uses virtual keys. macOS translates C/V using the active keyboard layout with
   Command held, then tries the ASCII-capable layout. ANSI positions are a last
-  fallback when neither layout produces the letter.
+  fallback when neither layout produces the letter. Keyboard-layout lookup runs
+  on the main dispatch queue; synthetic input stays on the capture worker.
 - The source window is saved before showing the overlay. Replacement hides,
   restores and verifies that source before pasting. Tray Open reuses a known
   source; without one it opens with empty input and performs no capture.
@@ -88,7 +92,9 @@ npm --prefix desktop run tauri -- build --no-bundle
 
 Regression tests cover empty/delayed clipboard reads, unknown and unsupported
 payloads, newer clipboard changes, large uncapped snapshots, tray opening without
-a source, layout keycodes, startup config errors and transition completion. Core
+a source, layout keycodes, startup config errors and transition completion,
+including early errors after showing. Probe tests cover missing change markers,
+stalled-child termination and capped output. Core
 tests cover config compatibility, symlink replacement/export refusal, valid
 duplicate model entries, provider error detail and a timeout against a valid
 completion response. Windows CI also executes a quoted key-command test.
@@ -123,9 +129,11 @@ requires `AppState` to be `Send + Sync` in each native workspace test run.
   formats cannot be restored after a changed selection; unchanged formats are left
   alone. HTML, file lists and app-private representations are not guaranteed.
   Identical Wayland prefixes may delay capture until the 700 ms polling limit;
-  capped markers cannot distinguish every simultaneous clipboard update. If X11
-  selection notifications are unavailable, capture still proceeds, but the prior
-  clipboard is not restored without a reliable comparison marker.
+  capped markers cannot distinguish every simultaneous clipboard update. Native
+  prefix fallback cannot compare every format, including X11 incremental
+  transfers. X11 clipboard managers that re-own CLIPBOARD and Windows delayed
+  rendering (including Word) may change a marker during capture. Restoration
+  then fails safe by leaving the current clipboard untouched.
 - Windows foreground restrictions and macOS Accessibility permissions can prevent
   replacement. The result remains on the clipboard with a manual-paste error.
 - No autostart, streaming, updater, signing, notarization or release publishing.
@@ -156,5 +164,7 @@ and record model label, operation, status and visible result without credentials
    Check malformed-config startup and an occupied startup shortcut separately.
 8. Test Esc navigation, tray Open with and without a previous source, Settings,
    close/hide and Quit. On Windows use a non-Latin layout and verify CLI output
-   and quoted key commands. On packaged macOS grant Accessibility, retry capture
+   and quoted key commands. In Word, capture a selection with an existing text
+   clipboard, then verify the selection and clipboard restoration. On packaged
+   macOS grant Accessibility, retry capture
    and verify copy/paste in multiple windows and terminals on both architectures.
