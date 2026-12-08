@@ -5,6 +5,7 @@ All notable changes to this project are documented here.
 ## [Unreleased]
 
 ### Added
+- **Export and import settings** to reuse models and profile on another computer: Export and Import buttons in settings (`~/text-actions-settings.json`), or `text-actions export [--include-keys] [<file>]` / `import [<file>]`. Literal API keys are left out unless asked for; import keeps the old settings as `config.json.bak` and keeps keys already on this computer.
 - **Screenshots as input**: with nothing selected and an image in the clipboard, the overlay sends the screenshot to the model, which reads the text from it. For a conversation thread it works on the last message, using the earlier ones as context. A screenshot blocked by a content filter is not sent to the fallback model.
 - **Fallback model**: when a provider's content filter (Azure) blocks harmless text, the fallback model (set in a model's settings, `set-fallback` in the script) answers instead, with a small note under the result. Without one, the error is short and names the category.
 - `Ctrl+1` to `Ctrl+9` run the matching item in the action list (numbers follow the filtered list). Each row shows its shortcut.

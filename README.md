@@ -111,6 +111,20 @@ text, for example a post that asks people to "dm me your rates". Open a model
 in settings and press **Set as fallback**: when the chosen model's filter
 blocks a request, the fallback answers instead and a small note says so.
 
+### Export and import
+
+To use the same models and profile on another computer, press **Export** in
+settings. It writes `~/text-actions-settings.json`. Copy that file to the
+other computer's home folder and press **Import** there.
+
+- Literal API keys are left out of the export (the note says how many); add
+  them again on the other computer. Env var names and key commands are kept,
+  since they hold no secret. `text-actions export --include-keys` keeps them.
+- Import replaces the current settings and saves the old ones as
+  `config.json.bak`. A model with no key in the file keeps the key it already
+  has, so importing again never drops a key.
+- From a terminal: `text-actions export [<file>]` and `text-actions import [<file>]`.
+
 ### Action options
 
 Actions in `actions.json` take a few optional fields:
@@ -199,6 +213,9 @@ text-actions models             # model list + default
 echo '<json>' | text-actions model-save   # add or update one model (reads stdin)
 text-actions model-delete <id>
 text-actions set-model <id>
+text-actions set-fallback [<id>]         # no id clears it
+text-actions export [--include-keys] [<file>]   # default ~/text-actions-settings.json
+text-actions import [<file>]             # old settings kept as config.json.bak
 ```
 
 ## Privacy
