@@ -153,7 +153,7 @@ fn clipboard_stamp(watch: &mut Option<os::ClipboardWatch>, deadline: Instant) ->
     }
 }
 fn probe_deadline() -> Instant {
-    Instant::now() + Duration::from_millis(100)
+    Instant::now() + Duration::from_millis(250)
 }
 fn text_payload(bytes: Vec<u8>) -> Payload {
     match String::from_utf8(bytes) {
@@ -225,7 +225,8 @@ fn poll_clipboard(
             Duration::from_millis(35).min(deadline.saturating_duration_since(Instant::now())),
         );
         let current = read(deadline.min(probe_deadline()))?;
-        if current != *previous || Instant::now() >= deadline {
+        let changed = current != *previous && current != Stamp::Unknown;
+        if changed || Instant::now() >= deadline {
             return Ok(current);
         }
     }
@@ -521,6 +522,25 @@ mod tests {
         let payload =
             read_wayland(|_| Ok(output(false, b"", b"Cannot connect to display"))).unwrap();
         assert!(payload == Payload::Unknown);
+    }
+    #[test]
+    fn unknown_probe_in_the_middle_of_polling_is_not_a_change() {
+        let mut reads = 0;
+        let stamp = poll_clipboard(
+            &Stamp::Wayland(Payload::Empty),
+            Duration::from_secs(1),
+            |_| {
+                reads += 1;
+                Ok(match reads {
+                    1 => Stamp::Unknown,
+                    2 => Stamp::Wayland(Payload::Empty),
+                    _ => Stamp::Wayland(Payload::Text("selection".into())),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(reads, 3);
+        assert!(stamp == Stamp::Wayland(Payload::Text("selection".into())));
     }
     #[test]
     fn empty_clipboard_poll_waits_for_a_delayed_copy() {
