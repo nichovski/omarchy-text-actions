@@ -23,6 +23,8 @@ select text  ->  Super+Alt+A  ->  pick an action  ->  Enter replaces the selecti
   vLLM, ...) and Azure OpenAI.
 - API key can be a literal value, an environment variable, or a command that
   prints it (so `pass`, `op`, `hort`, ... all work).
+- The result shows what changed: added words highlighted, removed words struck
+  through.
 - Result can replace the selection or be copied to the clipboard.
 
 ## Requirements

@@ -4,6 +4,9 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Added
+- The result screen shows what changed: added words are highlighted with the theme accent and removed words are struck through.
+
 ## [0.2.4] - 2026-09-29
 
 ### Fixed
