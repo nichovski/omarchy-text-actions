@@ -64,6 +64,8 @@ o.bind("SUPER + ALT + A", "Text actions", "$HOME/.config/omarchy/plugins/nichovs
    under the result and press `Enter` to run it on the result. `Ctrl+R`
    regenerates the last step, `Ctrl+Z` undoes it.
 
+![Result screen with changes highlighted and follow-up actions](result.png)
+
 ## Models and settings
 
 Open settings from the overlay:
