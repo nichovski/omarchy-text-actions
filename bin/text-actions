@@ -5,7 +5,7 @@
 # Subcommands:
 #   toggle                       Hide the overlay if open, otherwise capture
 #                                the current selection and open it with that text.
-#   run --action <id> [--model <id>] -- <text>
+#   run --action <id> [--model <id>] [--instruction <extra>] -- <text>
 #                                Run a built-in action over <text>.
 #   run --custom [--model <id>] -- <text> --instruction <instr>
 #                                Apply a free-form instruction to <text>.
@@ -19,6 +19,8 @@
 #   model-save <json>            Add or update one model (upsert by id).
 #   model-delete <id>            Remove a model.
 #   set-model <id>               Make <id> the default model.
+#   set-fallback [<id>]          Retry on <id> when a content filter blocks.
+#   profile-save                 Save stdin as your profile text.
 #
 # Everything lives in one file: ~/.config/text-actions/config.json (override
 # with TEXT_ACTIONS_CONFIG). The overlay passes text as a plain argv element,
@@ -34,6 +36,8 @@ EXTRA_RULE="Return only the resulting text, with no preamble, quotes or explanat
 MAX_RESPONSE_BYTES="${TEXT_ACTIONS_MAX_RESPONSE_BYTES:-2000000}"
 MAX_RESULT_BYTES="${TEXT_ACTIONS_MAX_RESULT_BYTES:-100000}"
 MAX_SELECTION_BYTES="${TEXT_ACTIONS_MAX_SELECTION_BYTES:-200000}"
+MAX_IMAGE_BYTES="${TEXT_ACTIONS_MAX_IMAGE_BYTES:-15000000}"
+IMAGE_RULE="The text to work on is in the attached screenshot. If it shows a conversation thread, work on the last message and use the earlier messages as context."
 
 # curl reads the auth header and the request body from files, so neither the
 # API key nor the selected text ever shows up in the process command line.
@@ -49,6 +53,7 @@ die() { printf 'text-actions: %s\n' "$1" >&2; exit 1; }
 STATE_DIR="${XDG_RUNTIME_DIR:-$HOME/.local/state}/text-actions"
 SELECTION_FILE="$STATE_DIR/selection"
 RESULT_FILE="$STATE_DIR/result"
+IMAGE_FILE="$STATE_DIR/image"
 STATE_MARKER="$STATE_DIR/.identity"
 STATE_IDENTITY="nichovski.text-actions state v1"
 
@@ -69,7 +74,7 @@ init_state_dir() {
     while IFS= read -r -d '' entry; do
       base="${entry##*/}"
       case "$base" in
-        selection|result|.tmp.*) rm -rf -- "$entry" ;;
+        selection|result|image|.tmp.*) rm -rf -- "$entry" ;;
         *) die "state dir $STATE_DIR is not ours ($base); remove it and retry" ;;
       esac
     done < <(find "$STATE_DIR" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
@@ -164,6 +169,18 @@ cmd_set_model() {
   jq --arg id "$id" '.defaultModel = $id' "$CONFIG_FILE" | write_config
 }
 
+# set-fallback [<id>] - model used when the chosen one's content filter blocks
+# a request. No id clears it.
+cmd_set_fallback() {
+  local id="${1:-}"
+  ensure_config
+  if [[ -n $id ]]; then
+    jq -e --arg id "$id" 'any(.models[]?; .id == $id)' "$CONFIG_FILE" >/dev/null \
+      || die "unknown model: $id"
+  fi
+  jq --arg id "$id" '.fallbackModel = $id' "$CONFIG_FILE" | write_config
+}
+
 cmd_model_save() {
   local raw norm id type
   ensure_config
@@ -243,7 +260,9 @@ is_terminal() {
 active_class() { hyprctl activewindow -j 2>/dev/null | jq -r '.class // empty'; }
 
 # Wayland has no "read the focused app's selection" call, so emulate the copy
-# key, take the clipboard, then put the previous clipboard back.
+# key, take the clipboard, then put the previous clipboard back. When nothing
+# is selected the clipboard keeps what it had; if that is an image (e.g. a
+# screenshot), it is saved to $TMP_DIR/image.png for the caller to stage.
 capture_selection() {
   local class had_prev=0
   local prev="$TMP_DIR/prev-clipboard"
@@ -262,7 +281,16 @@ capture_selection() {
   sleep 0.25
 
   # Cap only the staged selection, streaming it straight to a file.
-  wl-paste -n 2>/dev/null | head -c "$MAX_SELECTION_BYTES" >"$sel" || true
+  local types
+  types="$(wl-paste --list-types 2>/dev/null || true)"
+  if grep -Eq '^(text/|UTF8_STRING$|STRING$|TEXT$)' <<<"$types"; then
+    wl-paste -n --type text 2>/dev/null | head -c "$MAX_SELECTION_BYTES" >"$sel" || true
+  else
+    : >"$sel"
+    if grep -qx 'image/png' <<<"$types"; then
+      wl-paste --type image/png 2>/dev/null | head -c "$((MAX_IMAGE_BYTES + 1))" >"$TMP_DIR/image.png" || true
+    fi
+  fi
 
   if (( had_prev )); then
     wl-copy <"$prev" >/dev/null 2>&1 || true
@@ -286,10 +314,15 @@ cmd_toggle() {
   fi
   # Stage the captured text in the state dir; the overlay reads it from there,
   # so the selection never appears in a command line.
-  local sel
+  local sel image=false
   sel="$(capture_selection)"
   printf '%s' "${sel:0:MAX_SELECTION_BYTES}" | private_write "$SELECTION_FILE"
-  omarchy-shell shell summon "$PLUGIN_ID" '{"staged":true}'
+  rm -f -- "$IMAGE_FILE"
+  if [[ -z $sel && -s $TMP_DIR/image.png ]]; then
+    private_write "$IMAGE_FILE" <"$TMP_DIR/image.png"
+    image=true
+  fi
+  omarchy-shell shell summon "$PLUGIN_ID" "{\"staged\":true,\"image\":$image}"
 }
 
 # Print the staged selection for the overlay.
@@ -332,11 +365,24 @@ curl_chat() {
     -d @"$TMP_DIR/body.json"
 }
 
-# chat <model-json> <system> <user> - print the raw provider JSON response.
+# user_content <user> [<png>] - the user message content as JSON: plain text,
+# or text plus the image as a data URL. The image goes through files, never argv.
+user_content() {
+  if [[ -z ${2:-} ]]; then
+    jq -nc --arg u "$1" '$u'
+    return
+  fi
+  base64 -w0 <"$2" >"$TMP_DIR/image.b64"
+  jq -nc --arg u "$1" --rawfile img "$TMP_DIR/image.b64" \
+    '[{type:"text",text:$u},{type:"image_url",image_url:{url:("data:image/png;base64," + $img)}}]'
+}
+
+# chat <model-json> <system> <user> [<png>] - print the raw provider JSON response.
 chat() {
-  local m="$1" sys="$2" user="$3" type key body url
+  local m="$1" sys="$2" user="$3" image="${4:-}" type key body url
   type="$(jq -r '.type // "openai"' <<<"$m")"
   key="$(api_key_of "$m")" || exit 1
+  user_content "$user" "$image" >"$TMP_DIR/content.json"
 
   case "$type" in
     azure)
@@ -345,8 +391,8 @@ chat() {
       deployment="$(jq -r '.deployment // empty' <<<"$m")"
       version="$(jq -r '.apiVersion // "2024-10-21"' <<<"$m")"
       url="${endpoint%/}/openai/deployments/$deployment/chat/completions?api-version=$version"
-      body="$(jq -nc --arg s "$sys" --arg u "$user" \
-        '{messages:[{role:"system",content:$s},{role:"user",content:$u}]}')"
+      body="$(jq -nc --arg s "$sys" --slurpfile u "$TMP_DIR/content.json" \
+        '{messages:[{role:"system",content:$s},{role:"user",content:$u[0]}]}')"
       curl_chat "$url" "api-key: $key" "$body"
       ;;
     openai|*)
@@ -355,8 +401,8 @@ chat() {
       model="$(jq -r '.model // empty' <<<"$m")"
       [[ -n $base ]] || die "the base URL is not set for this model"
       [[ -n $model ]] || die "the model is not set for this model"
-      body="$(jq -nc --arg mdl "$model" --arg s "$sys" --arg u "$user" \
-        '{model:$mdl, messages:[{role:"system",content:$s},{role:"user",content:$u}]}')"
+      body="$(jq -nc --arg mdl "$model" --arg s "$sys" --slurpfile u "$TMP_DIR/content.json" \
+        '{model:$mdl, messages:[{role:"system",content:$s},{role:"user",content:$u[0]}]}')"
       curl_chat "${base%/}/chat/completions" "Authorization: Bearer $key" "$body"
       ;;
   esac
@@ -365,7 +411,7 @@ chat() {
 # --- commands ----------------------------------------------------------
 
 cmd_run() {
-  local kind="" action_id="" model_id="" text="" instruction="" staged=0 from_stdin=0 sys response result err
+  local kind="" action_id="" model_id="" text="" instruction="" staged=0 from_stdin=0 image="" sys response result err
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -387,6 +433,12 @@ cmd_run() {
   fi
   if (( staged )); then
     text="$(private_read "$SELECTION_FILE")"
+    # No text but a staged screenshot: the model reads the text from the image.
+    if [[ -z $text && -s $IMAGE_FILE && ! -L $IMAGE_FILE ]]; then
+      (( $(stat -c %s "$IMAGE_FILE") <= MAX_IMAGE_BYTES )) || die "the screenshot is too large (over $((MAX_IMAGE_BYTES / 1000000)) MB)"
+      image="$IMAGE_FILE"
+      text="$IMAGE_RULE"
+    fi
   elif (( from_stdin )); then
     text="$(head -c "$MAX_SELECTION_BYTES")"
   fi
@@ -395,6 +447,23 @@ cmd_run() {
     action)
       sys="$(jq -r --arg id "$action_id" '.[] | select(.id == $id) | .prompt' "$ACTIONS_FILE")"
       [[ -n $sys ]] || die "unknown action: $action_id"
+      # Actions marked "profile" get the user's own profile text as context.
+      if jq -e --arg id "$action_id" '.[] | select(.id == $id) | .profile == true' "$ACTIONS_FILE" >/dev/null; then
+        local profile
+        ensure_config
+        profile="$(jq -r '.profile // empty' "$CONFIG_FILE")"
+        [[ -n $profile ]] || die "this action needs your profile - open settings (Ctrl+,) and fill in Profile"
+        sys="$sys"$'\n\n'"Profile of the person writing:"$'\n'"$profile"$'\n\n'
+        [[ -z $image ]] || sys="$sys"$'\n\n'"If this person already appears in the screenshot, stay consistent with what they said."$'\n\n'
+      fi
+      # A variant (e.g. a reply tone) adds extra direction to the action.
+      [[ -z $instruction ]] || sys="$sys"$'\n\n'"Extra direction: ${instruction}"$'\n\n'
+      # "options": N asks for N drafts; the overlay splits them on the --- lines.
+      local options
+      options="$(jq -r --arg id "$action_id" '.[] | select(.id == $id) | .options // 1' "$ACTIONS_FILE")"
+      if [[ $options =~ ^[0-9]+$ ]] && (( options > 1 )); then
+        sys="$sys"$'\n\n'"Write ${options} different versions, each from a different angle. Separate them with a line that contains only ---. Do not number or label them."$'\n\n'
+      fi
       ;;
     custom)
       if [[ -z $instruction ]]; then IFS= read -r instruction || true; fi
@@ -410,7 +479,24 @@ cmd_run() {
 
   local model
   model="$(select_model "$model_id")" || exit 1
-  response="$(chat "$model" "$sys $EXTRA_RULE" "$text")" || exit 1
+  response="$(chat "$model" "$sys $EXTRA_RULE" "$text" "$image")" || exit 1
+  # A provider's content filter (Azure) can block harmless text, e.g. a post
+  # asking for "rates". Retry once on the fallback model, if one is set.
+  if jq -e '.error.code? == "content_filter"' <<<"$response" >/dev/null 2>&1; then
+    local cats fb fbmodel
+    cats="$(jq -r '[.error.innererror.content_filter_result // {} | to_entries[] | select(.value.filtered == true) | "\(.key): \(.value.severity // "detected")"] | join(", ")' <<<"$response" 2>/dev/null || true)"
+    fb="$(jq -r '.fallbackModel // empty' "$CONFIG_FILE")"
+    fbmodel="$(jq -c --arg id "$fb" '.models[]? | select(.id == $id)' "$CONFIG_FILE")"
+    # The fallback may not read images, so a blocked screenshot stops here.
+    if [[ -n $image ]]; then
+      die "the provider's content filter blocked this screenshot (${cats:-no details}). Select the text instead, or pick another model in the footer."
+    elif [[ -n $fbmodel && $fb != "$(jq -r '.id' <<<"$model")" ]]; then
+      printf 'note: the content filter blocked this (%s), so %s answered.\n' "${cats:-no details}" "$(jq -r '.label // .id' <<<"$fbmodel")" >&2
+      response="$(chat "$fbmodel" "$sys $EXTRA_RULE" "$text")" || exit 1
+    else
+      die "the provider's content filter blocked this text (${cats:-no details}). Pick another model in the footer, or set a fallback model in Options."
+    fi
+  fi
   result="$(jq -r 'if .error then empty else (.choices[0].message.content // empty) end' <<<"$response")"
   if [[ -z $result ]]; then
     err="$(jq -r '.error.message // (.error | tostring) // empty' <<<"$response" 2>/dev/null || true)"
@@ -452,7 +538,15 @@ cmd_stage_result() {
   printf '%s' "$text" | private_write "$RESULT_FILE"
 }
 
-cmd_list() { jq -c '[.[] | {id, label, icon}]' "$ACTIONS_FILE"; }
+cmd_list() { jq -c '[.[] | {id, label, icon, output: (.output // "replace"), variants: (.variants // []), options: (.options // 1)}]' "$ACTIONS_FILE"; }
+
+# Save stdin as the profile text actions marked "profile" send as context.
+cmd_profile_save() {
+  local text
+  ensure_config
+  text="$(head -c "$MAX_SELECTION_BYTES")"
+  jq --arg p "$text" '.profile = $p' "$CONFIG_FILE" | write_config
+}
 
 usage() {
   cat <<'USAGE'
@@ -462,6 +556,7 @@ Usage: text-actions <command> [args]
   run --action <id> [--model <id>] [--staged] [-- <text>]
   run --custom [--model <id>] [--staged] [-- <text>] [--instruction <instr>]
   run ... --stdin        # text on stdin (after the instruction line for --custom)
+                         # --staged with no text but a staged screenshot sends the image
   stage-result           # stdin becomes the result paste/copy use
   paste [<text>]
   copy  [<text>]
@@ -473,6 +568,8 @@ Usage: text-actions <command> [args]
   model-save <json>
   model-delete <id>
   set-model <id>
+  set-fallback [<id>]    # model to retry on when a content filter blocks; no id clears
+  profile-save           # stdin becomes your profile (context for "profile" actions)
 USAGE
 }
 
@@ -490,6 +587,8 @@ case "${1:-}" in
   model-save)   shift; cmd_model_save "$@" ;;
   model-delete) shift; cmd_model_delete "$@" ;;
   set-model)    shift; cmd_set_model "$@" ;;
+  set-fallback) shift; cmd_set_fallback "$@" ;;
+  profile-save) shift; cmd_profile_save ;;
   ""|-h|--help) usage ;;
   *) usage; exit 1 ;;
 esac
