@@ -25,6 +25,8 @@ select text  ->  Super+Alt+A  ->  pick an action  ->  Enter replaces the selecti
   prints it (so `pass`, `op`, `hort`, ... all work).
 - The result shows what changed: added words highlighted, removed words struck
   through.
+- Keep working on the result: follow-up actions, a refine box, regenerate and
+  undo.
 - Result can replace the selection or be copied to the clipboard.
 
 ## Requirements
@@ -58,6 +60,9 @@ o.bind("SUPER + ALT + A", "Text actions", "$HOME/.config/omarchy/plugins/nichovs
 3. Type to filter an action and press `Enter`, or type an instruction
    (e.g. "translate to German") and press `Enter`.
 4. `Enter` replaces the selection, `Copy` copies the result, `Esc` goes back.
+5. Not quite right? Click a follow-up action, or type an instruction in the box
+   under the result and press `Enter` to run it on the result. `Ctrl+R`
+   regenerates the last step, `Ctrl+Z` undoes it.
 
 ## Models and settings
 
@@ -131,6 +136,7 @@ text-actions run --action <id> [--model <id>] [--staged] [-- <text>]
 text-actions run --custom [--model <id>] [--staged] [-- <text>] [--instruction <instr>]
 text-actions paste [<text>]     # no argument: pastes the last result
 text-actions copy  [<text>]     # no argument: copies the last result
+text-actions stage-result       # stdin becomes the result paste/copy use
 text-actions selection          # print the staged selection
 text-actions capture            # print the current selection (debugging)
 text-actions list               # actions as JSON
