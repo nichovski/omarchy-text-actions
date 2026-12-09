@@ -243,6 +243,8 @@ Secrets and user text stay off the process command line:
 
 The separate Tauri v2 app is in `desktop/`. It shares the Omarchy settings
 format and built-in actions. The Omarchy plugin above remains independent.
+On Omarchy, use the plugin: it keeps the Omarchy look and theme. The desktop app
+is for Windows, macOS and other Linux desktops.
 The desktop app has actions, result/history, settings, model editor and profile
 screens, screenshot preview, drafts, variants, diff, copy and replacement.
 
