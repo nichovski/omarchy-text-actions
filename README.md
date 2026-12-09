@@ -239,6 +239,135 @@ Secrets and user text stay off the process command line:
   through files. A screenshot is never sent to the fallback model, which may
   not read images.
 
+## Desktop app (Windows, macOS and Linux)
+
+The separate Tauri v2 app is in `desktop/`. It shares the Omarchy settings
+format and built-in actions. The Omarchy plugin above remains independent.
+The desktop app has actions, result/history, settings, model editor and profile
+screens, screenshot preview, drafts, variants, diff, copy and replacement.
+
+### Install and start
+
+There is no CI and there are no prebuilt installers. Build the installer on
+the target OS itself (see Build from source below; on Windows run
+`npm --prefix desktop run tauri -- build --bundles nsis`, on macOS
+`npm --prefix desktop run tauri -- build --bundles dmg`). Builds are unsigned.
+Interaction checks are release gates; see
+[acceptance gate](docs/features/2026-12-08-cross-platform-desktop.md).
+
+On Arch/Omarchy use the AppImage, copied to the Linux filesystem, for example
+`~/Applications/`. Set its executable bit there. NTFS does not retain executable
+permissions reliably. Start it manually and keep it running in the tray. There
+is no autostart, updater, signing or notarization.
+
+Windows may show SmartScreen for the unsigned installer. Review its origin
+before choosing **More info > Run anyway**. On macOS, open the app using Finder's
+context menu and **Open**; if blocked, review **System Settings > Privacy &
+Security > Open Anyway**. The first attempted capture requests Accessibility
+permission. Grant it to the packaged app, then retry capture.
+
+### Shortcuts and platform requirements
+
+- Windows defaults to `Ctrl+Alt+A`, macOS to `Cmd+Alt+A`, Linux X11 to
+  `Super+Alt+A`. In Settings, choose **Change** on the Shortcut row, press a combo
+  containing a modifier and a key, or Backspace to restore the default. Esc
+  cancels recording. Registration failure leaves the old binding and config.
+- On Wayland, set a desktop keybinding to `text-actions-desktop --toggle` using
+  the installed executable's full path if it is not on PATH. The shortcut row
+  explains this and is disabled. `--toggle` also works on the initial launch.
+- Hyprland capture/paste needs `hyprctl`, `wtype`, `wl-copy` and `wl-paste`.
+  It works with both the classic and the Lua (0.57+) Hyprland config syntax.
+  It waits 250 ms before sending the copy/paste shortcut so invocation keys can
+  be released. It does not depend on X11 or Xwayland. The app captures before
+  showing its window and verifies
+  source focus before pasting. Other Wayland compositors are not supported for
+  automatic capture/paste in this version.
+  Hyprland does not expose a reliable held-modifier query here; release the
+  binding before the delay ends.
+- X11 needs a running X server and EWMH window manager. Windows uses an explicit
+  terminal process/class list. Classic console copy uses Enter only after the
+  console API confirms a nonempty selection; if inspection fails, use Windows
+  Terminal or copy manually. macOS uses Command+C/V and native Accessibility
+  window identity. Focus restrictions can prevent replacement on every OS.
+  In that case the result remains copied and an error explains manual paste.
+- Capturing preserves supported text or image clipboard payloads. Unsupported
+  Wayland types are restored through the raw default representation when readable.
+  An unchanged clipboard is left alone, including unsupported native formats.
+  Unknown snapshots are never treated as empty or cleared. Clipboard ownership races are checked
+  with change markers, not an OS-wide lock. Polling uses native change counters
+  or selection notifications, and a bounded prefix on Wayland. Avoid changing the clipboard during
+  capture. Capturing a screenshot with nothing selected reuses the image.
+
+The overlay closes on blur; closing its window hides it. Tray **Quit** exits.
+Esc moves back through screens; in a running request it dismisses and cancels.
+Ctrl+1..9 uses the filtered action list or copies a draft. Ctrl+R regenerates,
+Ctrl+Z undoes a successful step when the refine field is empty, Ctrl+, opens
+Settings, and Ctrl+S saves a model or profile. Enter refines when that field has
+text; otherwise it accepts the result. Diff is display-only.
+
+### Configuration and transfer
+
+Config is `~/.config/text-actions/config.json` on Linux and macOS, and
+`%APPDATA%\text-actions\config.json` on Windows. `TEXT_ACTIONS_CONFIG` overrides
+it. Avoid editing settings simultaneously in desktop and Omarchy: atomic writes
+prevent partial JSON, but cannot merge independent edits.
+
+Settings Export/Import and CLI commands use `~/text-actions-settings.json` by
+default. Literal `apiKey` is omitted on normal export; `apiKeyEnv` and
+`keyCommand` remain. Import first validates, backs up to `config.json.bak`, then
+replaces settings, retaining local keys by model id when imported keys are
+empty. Unknown fields, including `shortcut`, survive transfer. Actions stay
+separate; `TEXT_ACTIONS_ACTIONS` points to a custom action JSON file.
+
+Import accepts incomplete model definitions and unknown provider names, matching
+the engine. Null string fields load as empty; unknown provider types use the
+OpenAI request format. Saving config replaces a symlink with a private file;
+export refuses symlink targets. Malformed config is shown as a settings error
+without aborting startup or overwriting the file.
+
+```bash
+text-actions-desktop --toggle
+text-actions-desktop export
+text-actions-desktop export --include-keys /path/to/private-settings.json
+text-actions-desktop import /path/to/settings.json
+```
+
+Key priority is literal key, configured environment variable, then key command.
+A configured but empty environment variable is an error. Key commands run in
+`/bin/sh -c` on Unix and `cmd.exe /D /S /C` on Windows. Shell-specific commands
+may need adjustment after transfer. Unix files are written atomically with
+0600 permissions; Windows files get a protected owner-only DACL. Protect
+exports that explicitly include keys.
+
+Rust sends non-streaming OpenAI-compatible or Azure requests with a 120-second
+timeout, a 2 MB response cap and a 100 KB result cap. Selected text is truncated
+to 200 KB at a UTF-8 boundary. Images are limited to 15 MB PNG and 40 million decoded pixels. Only prompt-side
+`content_filter` errors retry once on a different configured fallback. Images
+never go to the fallback. Selections, screenshots and history stay in memory;
+the desktop app does not use the shell engine's staging files.
+
+### Build from source on Linux
+
+Install Node.js 24+, Rust stable and the [Tauri Linux prerequisites](https://v2.tauri.app/start/prerequisites/).
+On Arch the development packages are `webkit2gtk-4.1`, `base-devel`, `curl`,
+`wget`, `file`, `openssl`, `librsvg`, `libappindicator-gtk3` and `patchelf`.
+Use the main repo checkout because the core embeds its root `actions.json`.
+
+```bash
+export CARGO_TARGET_DIR="$HOME/.cache/text-actions-desktop/target"
+npm --prefix desktop ci
+cargo test --locked --manifest-path desktop/Cargo.toml -p text-actions-core
+npm --prefix desktop run typecheck
+npm --prefix desktop test
+npm --prefix desktop run tauri -- build --no-bundle
+APPIMAGE_EXTRACT_AND_RUN=1 npm --prefix desktop run tauri -- build --bundles appimage
+```
+
+For interactive development use `npm --prefix desktop run tauri -- dev`, with
+the same Cargo target directory. That command opens the native app and can
+capture clipboard/selection when invoked. Installer compilation alone does not
+prove Windows/macOS focus and paste behavior.
+
 ## License
 
 MIT
