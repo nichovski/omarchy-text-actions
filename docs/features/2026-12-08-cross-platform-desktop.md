@@ -97,7 +97,7 @@ including early errors after showing. Probe tests cover missing change markers,
 stalled-child termination and capped output. Core
 tests cover config compatibility, symlink replacement/export refusal, valid
 duplicate model entries, provider error detail and a timeout against a valid
-completion response. Windows CI also executes a quoted key-command test.
+completion response. A Windows-only test covers quoted key commands.
 Import tests explicitly cover replacement, save and load of incomplete models,
 and a mock request from an unknown provider type verifies OpenAI URL/auth/body.
 The macOS key lookup has a Dvorak mapping test that uses no native input.
@@ -105,13 +105,11 @@ Frontend unit tests cover `Session.variant` with the original screenshot and
 session reset behavior. The asynchronous error branch in `main.ts:run` has no
 automated test and remains an interactive acceptance check.
 
-The installer workflow runs on Ubuntu 22.04, Windows 2022 and `macos-latest`.
-It builds the frontend before Rust tests/lint, runs full workspace tests and
-checks artifact presence. macOS installs both Apple-silicon and Intel Rust
-targets, checks the Intel workspace and builds `universal-apple-darwin` DMGs.
-Artifacts are unsigned and are not releases.
+There is no CI: the GitHub Actions workflow was removed on 2026-12-09 to save
+GitHub Actions minutes. Before removal it built green on Ubuntu 22.04, Windows
+2022 and `macos-latest` (universal DMG) at commit 4944855.
 
-Green Windows and macOS jobs are required before treating those full application
+A local build and run on Windows and macOS is required before treating those
 builds as verified. Isolated adapter checks alone do not prove `lib.rs`, command
 integration, native packaging or interactive behavior. A compile-time test
 requires `AppState` to be `Send + Sync` in each native workspace test run.

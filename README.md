@@ -248,11 +248,11 @@ screens, screenshot preview, drafts, variants, diff, copy and replacement.
 
 ### Install and start
 
-The **Desktop installers** GitHub Actions workflow builds unsigned AppImage and
-`.deb` artifacts for Linux, NSIS `.exe` for Windows and universal `.dmg` for
-Apple silicon and Intel macOS. Download
-artifacts from a successful workflow run. They are CI artifacts, not signed
-releases. Native installer CI and interaction checks are release gates; see
+There is no CI and there are no prebuilt installers. Build the installer on
+the target OS itself (see Build from source below; on Windows run
+`npm --prefix desktop run tauri -- build --bundles nsis`, on macOS
+`npm --prefix desktop run tauri -- build --bundles dmg`). Builds are unsigned.
+Interaction checks are release gates; see
 [acceptance gate](docs/features/2026-12-08-cross-platform-desktop.md).
 
 On Arch/Omarchy use the AppImage, copied to the Linux filesystem, for example
