@@ -114,6 +114,22 @@ builds as verified. Isolated adapter checks alone do not prove `lib.rs`, command
 integration, native packaging or interactive behavior. A compile-time test
 requires `AppState` to be `Send + Sync` in each native workspace test run.
 
+## Found in the real Hyprland run (2026-12-09)
+
+- Hyprland 0.57 with a Lua config rejects `hyprctl dispatch <name> <args>`; it only
+  takes Lua expressions such as `hl.dsp.focus({ window = "address:0x.." })`. Every
+  overlay dispatch failed and the overlay showed "hyprctl failed". `hypr_dispatch`
+  in `platform/linux.rs` tries the classic form, falls back to the Lua form, and
+  remembers which one worked.
+- `input:float_switch_override_focus` (on by default) gives focus to the window under
+  the pointer when a window switches from tiled to floating. The overlay mapped tiled
+  and was then floated, so it lost focus and hid on blur. On Wayland the window is
+  now non-resizable, so Hyprland maps it floating from the start.
+- `alter_zorder` / `bring_to_top` also moved focus away, so that step was removed;
+  focusing a floating window already raises it.
+- Verified end to end on this machine: capture from Kate, real Azure Fix Grammar,
+  diff, Enter replaced the text. Screenshot input was not re-run.
+
 ## Known limits
 
 - macOS mixed-DPI displays can place the overlay on the wrong monitor because

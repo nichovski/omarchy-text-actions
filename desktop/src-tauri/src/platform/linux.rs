@@ -145,6 +145,37 @@ pub struct Source {
     y: i32,
     monitor: Option<i64>,
 }
+/// Hyprland with a Lua config (0.57+) rejects the classic `dispatch name args`
+/// form, so the Lua expression is sent when the classic form fails. The form
+/// that worked first is used from then on.
+static HYPR_LUA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+fn hypr_dispatch(classic: &[&str], lua: &str) -> Result<()> {
+    let mut args = vec!["dispatch"];
+    args.extend_from_slice(classic);
+    let classic_call = || command("hyprctl", &args).map(drop);
+    let lua_call = || command("hyprctl", &["dispatch", lua]).map(drop);
+    match HYPR_LUA.get() {
+        Some(true) => return lua_call(),
+        Some(false) => return classic_call(),
+        None => {}
+    }
+    match classic_call() {
+        Ok(()) => {
+            let _ = HYPR_LUA.set(false);
+            Ok(())
+        }
+        Err(classic) => {
+            lua_call().map_err(|lua| {
+                anyhow::anyhow!("hyprctl dispatch failed (classic: {classic}; Lua: {lua})")
+            })?;
+            let _ = HYPR_LUA.set(true);
+            Ok(())
+        }
+    }
+}
+fn lua_window(address: &str) -> String {
+    format!("window = \"address:{address}\"")
+}
 fn hypr_active() -> Result<Value> {
     Ok(serde_json::from_slice(&command(
         "hyprctl",
@@ -223,9 +254,9 @@ pub fn same_source(source: &Source) -> Result<bool> {
 }
 pub fn restore(source: &Source) -> Result<()> {
     if wayland() {
-        command(
-            "hyprctl",
-            &["dispatch", "focuswindow", &format!("address:{}", source.id)],
+        hypr_dispatch(
+            &["focuswindow", &format!("address:{}", source.id)],
+            &format!("hl.dsp.focus({{ {} }})", lua_window(&source.id)),
         )?;
     } else {
         let (conn, screen) = x11rb::connect(None)?;
@@ -353,9 +384,10 @@ pub fn overlay(source: Option<&Source>) -> Result<()> {
             );
             std::thread::sleep(Duration::from_millis(25));
         };
-        command(
-            "hyprctl",
-            &["dispatch", "setfloating", &format!("address:{address}")],
+        let window = lua_window(&address);
+        hypr_dispatch(
+            &["setfloating", &format!("address:{address}")],
+            &format!("hl.dsp.window.float({{ action = \"on\", {window} }})"),
         )?;
         let monitors: Vec<Value> =
             serde_json::from_slice(&command("hyprctl", &["monitors", "-j"])?)?;
@@ -382,30 +414,24 @@ pub fn overlay(source: Option<&Source>) -> Result<()> {
             let h = height.min(560);
             let x = monitor["x"].as_i64().unwrap_or(0) + (width - w) / 2;
             let y = monitor["y"].as_i64().unwrap_or(0) + (height - h) / 2;
-            command(
-                "hyprctl",
+            hypr_dispatch(
                 &[
-                    "dispatch",
                     "resizewindowpixel",
                     &format!("exact {w} {h},address:{address}"),
                 ],
+                &format!("hl.dsp.window.resize({{ x = {w}, y = {h}, {window} }})"),
             )?;
-            command(
-                "hyprctl",
+            hypr_dispatch(
                 &[
-                    "dispatch",
                     "movewindowpixel",
                     &format!("exact {x} {y},address:{address}"),
                 ],
+                &format!("hl.dsp.window.move({{ x = {x}, y = {y}, {window} }})"),
             )?;
         }
-        command(
-            "hyprctl",
-            &["dispatch", "focuswindow", &format!("address:{address}")],
-        )?;
-        command(
-            "hyprctl",
-            &["dispatch", "alterzorder", &format!("top,address:{address}")],
+        hypr_dispatch(
+            &["focuswindow", &format!("address:{address}")],
+            &format!("hl.dsp.focus({{ {window} }})"),
         )?;
         anyhow::ensure!(
             hypr_active()?["address"].as_str() == Some(&address),

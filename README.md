@@ -276,6 +276,7 @@ permission. Grant it to the packaged app, then retry capture.
   the installed executable's full path if it is not on PATH. The shortcut row
   explains this and is disabled. `--toggle` also works on the initial launch.
 - Hyprland capture/paste needs `hyprctl`, `wtype`, `wl-copy` and `wl-paste`.
+  It works with both the classic and the Lua (0.57+) Hyprland config syntax.
   It waits 250 ms before sending the copy/paste shortcut so invocation keys can
   be released. It does not depend on X11 or Xwayland. The app captures before
   showing its window and verifies

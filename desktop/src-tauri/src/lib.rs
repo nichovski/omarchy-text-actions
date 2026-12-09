@@ -310,6 +310,14 @@ fn cli() -> Result<()> {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let handle = app.handle();
+            if platform::wayland() {
+                // A fixed-size window maps floating in Hyprland. Switching a tiled
+                // window to floating later hands focus to the window under the
+                // pointer (float_switch_override_focus), which dismisses the overlay.
+                if let Some(window) = handle.get_webview_window("main") {
+                    window.set_resizable(false)?;
+                }
+            }
             let state = handle.state::<AppState>();
             let config =
                 config_for_ui(&state, config::path().and_then(|path| config::load(&path)))?;
